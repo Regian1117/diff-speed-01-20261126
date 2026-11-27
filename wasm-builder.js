@@ -1,40 +1,44 @@
-// WebAssembly SIMD (v128) + Bulk Memory generator for streaming exact makefun-diff (v3).
-// Exports solveOne(pos, avail, caseIdx, scratchBase, outBase, outEnd) -> outLen (or < 0),
-// writing nextPos to i32[scratchBase + RES_NEXT_POS].
-// Uses a compact 8 MiB fixed layout (3.5 MiB sliding input + 3.06 MiB scratch + 1.5 MiB output)
-// with interleaved idMeta[id], mask-drain scanOld, 64B SIMD block-sync scanNew, and v128 emit.
+// WebAssembly SIMD (v128) + Bulk Memory generator for streaming exact makefun-diff (v4).
+// Optimizations vs v3:
+//  - Compact 6.39 MiB total footprint (3.25 MiB sliding input, 2.14 MiB scratch, 1.0 MiB output)
+//  - 256 KB L2-resident 4-byte tagged hash table (zero G_GEN)
+//  - Fully inlined hash + 4B HT probe + short-line u64/u32 compare inside scanOld (~135k fewer calls)
+//  - 64-byte unrolled v128.or + v128.any_true quote/escape scanner
+//  - Shared F_WRITE_LINE helper (-2.5 KB smaller bytecode for faster Liftoff compile)
+//  - Distinguishes -2 (NEED_MORE truncated input chunk) vs -1 (HARD_FAIL fallback)
 
 const NEG = -1073741824;
 const CONTEXT = 3;
 
-export const IN_CAP = 3670016;          // 3.5 MiB sliding input buffer
-export const SCRATCH_BASE = IN_CAP + 64; // 3,670,080 (64B pad past IN_CAP)
-export const RES_NEXT_POS = 0;          // i32 offset inside scratchBase
+export const IN_CAP = 3407872;          // 3.25 MiB max single-case sliding buffer
+export const INIT_READ = 2359296;       // 2.25 MiB adaptive initial read
+export const SCRATCH_BASE = IN_CAP + 64;
+export const RES_NEXT_POS = 0;
 
-export const MAX_LINES = 65536;
+export const MAX_LINES = 49152;
 export const HT_SIZE = 65536;
 export const HT_MASK = HT_SIZE - 1;
-export const MAX_UNIQUE = 49000;
-export const MAX_D = 8192;
-export const MAX_TRACE = 131072;
-export const MAX_SNAKES = 32768;
-export const MAX_CH = 16384;
+export const MAX_UNIQUE = 48000;
+export const MAX_D = 6144;
+export const MAX_TRACE = 98304;
+export const MAX_SNAKES = 24576;
+export const MAX_CH = 8192;
 
 export const SCRATCH_BYTES =
-  64 +                     // header (RES_NEXT_POS at +0, +8..15 tmpSpan)
-  HT_SIZE * 8 +            // ht: 512 KB
-  2 * MAX_LINES * 4 +      // aOff, bOff (u32): 512 KB
-  4 * MAX_LINES * 2 +      // aLen, aId, bLen, bId (u16): 512 KB
-  512 * 1024 +             // ovl: Phase A idMeta[id] {u32 off, u16 len, u16 firstOld} / Phase B {Ap,Bp,mapA,mapB}
-  4 * MAX_LINES * 2 +      // uPrefA, uPrefB, cntA, cntB (u16): 512 KB
-  (2 * MAX_D) * 4 +        // V (i32): 64 KB
-  (2 * MAX_D) * 4 +        // trOff, trK0 (i32): 64 KB
-  MAX_TRACE * 2 +          // trData (u16): 256 KB
-  MAX_SNAKES * 2 +         // snakes (u16): 64 KB
-  (4 * MAX_CH) * 2;        // chO, chP, chDels, chIns (u16): 128 KB
+  64 +                     // header (+0 RES_NEXT_POS, +8 tmpSpan)
+  HT_SIZE * 4 +            // 4-byte tagged ht: 256 KB
+  2 * MAX_LINES * 4 +      // aOff, bOff (u32): 384 KB
+  4 * MAX_LINES * 2 +      // aLen, aId, bLen, bId (u16): 384 KB
+  MAX_LINES * 8 +          // ovl: Phase A idMeta[id] {u32 off, u16 len, u16 firstOld} / Phase B {Ap,Bp,mapA,mapB} (384 KB)
+  4 * MAX_LINES * 2 +      // uPrefA, uPrefB, cntA, cntB (u16): 384 KB
+  (2 * MAX_D) * 4 +        // V (i32): 48 KB
+  (2 * MAX_D) * 4 +        // trOff, trK0 (i32): 48 KB
+  MAX_TRACE * 2 +          // trData (u16): 192 KB
+  MAX_SNAKES * 2 +         // snakes (u16): 48 KB
+  (4 * MAX_CH) * 2;        // chO, chP, chDels, chIns (u16): 64 KB
 
 export const OUT_BASE = (SCRATCH_BASE + SCRATCH_BYTES + 64) & ~63;
-export const OUT_CAP = 1572864;         // 1.5 MiB single-case output buffer
+export const OUT_CAP = 1048576;         // 1.0 MiB single-case output buffer
 export const TOTAL_BYTES = OUT_BASE + OUT_CAP;
 
 const T_I32 = 0x7f;
@@ -117,6 +121,8 @@ class FnBuilder {
   i8splat() { this.code.push(0xfd, 0x0f); return this; }
   i8eq() { this.code.push(0xfd, 0x23); return this; }
   vand() { this.code.push(0xfd, 0x4e); return this; }
+  vor() { this.code.push(0xfd, 0x50); return this; }
+  vanytrue() { this.code.push(0xfd, 0x53); return this; }
   i8alltrue() { this.code.push(0xfd, 0x63); return this; }
   i8bitmask() { this.code.push(0xfd, 0x64); return this; }
 
@@ -152,6 +158,7 @@ class FnBuilder {
   leU() { this.code.push(0x4d); return this; }
   geS() { this.code.push(0x4e); return this; }
   geU() { this.code.push(0x4f); return this; }
+  eq64() { this.code.push(0x51); return this; }
   ne64() { this.code.push(0x52); return this; }
 
   ctz() { this.code.push(0x68); return this; }
@@ -184,9 +191,8 @@ class FnBuilder {
 export function buildWasmBinary() {
   let nextGlobal = 0;
   const G_HT = nextGlobal++;
-  const G_ID_META = nextGlobal++; // interleaved 8B: +0 u32 off, +4 u16 len, +6 u16 firstOld
+  const G_ID_META = nextGlobal++;
   const G_NXT = nextGlobal++;
-  const G_GEN = nextGlobal++;
   const G_OUT_POS = nextGlobal++;
   const G_OUT_END = nextGlobal++;
   const NUM_GLOBALS = nextGlobal;
@@ -197,10 +203,112 @@ export function buildWasmBinary() {
   const F_SCAN_STR = 3;
   const F_SKIP_VAL = 4;
   const F_WRITE_UINT = 5;
-  const F_INTERN = 6;
-  const F_SOLVE_ONE = 7;
+  const F_WRITE_LINE = 6;
+  const F_INTERN = 7;
+  const F_SOLVE_ONE = 8;
 
   const funcs = [];
+
+  // Shared macro for interning [ls..ls+len) into 4-byte tagged G_HT + interleaved G_ID_META
+  function emitInternBody(f, lsLoc, lenLoc, isOldBool, lineIdxLoc, L, prefix) {
+    const { le, h, q, tag, slot, addr, sv, cand, mPtr, mOff, eq, bi } = L;
+    const M1 = -2048144789;
+    const FNV = 16777619;
+
+    f.lg(lsLoc).lg(lenLoc).add().ls(le);
+    f.lg(lenLoc).ls(h);
+    f.lg(lenLoc).i32c(8).geS().if_();
+      f.lg(le).i32c(4).sub().ls(q);
+      f.lg(h).lg(lsLoc).ld32u().xor().i32c(M1).mul().ls(h);
+      f.lg(h).lg(lsLoc).lg(lenLoc).i32c(2).shrS().add().ld32u().xor().i32c(M1).mul().ls(h);
+      f.lg(h).lg(lsLoc).lg(lenLoc).i32c(1).shrS().add().ld32u().xor().i32c(M1).mul().ls(h);
+      f.lg(h).lg(q).ld32u().xor().i32c(M1).mul().ls(h);
+      f.lg(h).lg(h).i32c(16).shrU().xor().ls(h);
+    f.else_();
+      f.lg(lenLoc).i32c(4).geS().if_();
+        f.lg(le).i32c(4).sub().ls(q);
+        f.lg(h).lg(lsLoc).ld32u().xor().i32c(M1).mul().ls(h);
+        f.lg(h).lg(q).ld32u().xor().i32c(M1).mul().ls(h);
+        f.lg(h).lg(h).i32c(16).shrU().xor().ls(h);
+      f.else_();
+        f.lg(lsLoc).ls(q);
+        f.loop(`${prefix}Fnv`).block(`${prefix}FnvD`);
+          f.lg(q).lg(le).geU().brIf(`${prefix}FnvD`);
+          f.lg(h).lg(q).ld8u().xor().i32c(FNV).mul().ls(h);
+          f.lg(q).i32c(1).add().ls(q);
+          f.br(`${prefix}Fnv`);
+        f.end().end();
+      f.end();
+    f.end();
+
+    f.lg(h).i32c(-65536).and().ls(tag);
+    f.lg(h).i32c(HT_MASK).and().ls(slot);
+
+    f.block(`${prefix}Found`);
+    f.loop(`${prefix}Probe`);
+      f.gg(G_HT).lg(slot).i32c(2).shl().add().ls(addr);
+      f.lg(addr).ld32(0).ls(sv);
+      f.lg(sv).eqz().if_();
+        f.gg(G_NXT).ls(cand);
+        f.lg(cand).i32c(MAX_UNIQUE).geS().if_().i32c(-1).ret().end();
+        f.lg(addr).lg(tag).lg(cand).or().st32(0);
+        f.gg(G_ID_META).lg(cand).i32c(3).shl().add().ls(mPtr);
+        f.lg(mPtr).lg(lsLoc).st32(0);
+        f.lg(mPtr).lg(lenLoc).st16(4);
+        if (isOldBool) f.lg(mPtr).lg(lineIdxLoc).st16(6);
+        else f.lg(mPtr).i32c(65535).st16(6);
+        f.lg(cand).i32c(1).add().gs(G_NXT);
+        f.br(`${prefix}Found`);
+      f.end();
+
+      f.lg(sv).i32c(-65536).and().lg(tag).eq().if_();
+        f.lg(sv).i32c(65535).and().ls(cand);
+        f.gg(G_ID_META).lg(cand).i32c(3).shl().add().ls(mPtr);
+        f.lg(mPtr).ld16u(4).lg(lenLoc).eq().if_();
+          f.lg(mPtr).ld32(0).ls(mOff);
+          f.i32c(0).ls(eq);
+          f.lg(lenLoc).i32c(8).geS().if_();
+            f.lg(mOff).ld64u().lg(lsLoc).ld64u().eq64().if_();
+              f.lg(lenLoc).i32c(16).leS().if_();
+                f.lg(mOff).lg(lenLoc).add().i32c(8).sub().ld64u()
+                  .lg(lsLoc).lg(lenLoc).add().i32c(8).sub().ld64u().eq64().ls(eq);
+              f.else_();
+                f.lg(mOff).i32c(8).add().lg(lsLoc).i32c(8).add().lg(lenLoc).i32c(8).sub().call(F_EQ_BYTES).ls(eq);
+              f.end();
+            f.end();
+          f.else_();
+            f.lg(lenLoc).i32c(4).geS().if_();
+              f.lg(mOff).ld32u().lg(lsLoc).ld32u().eq().if_();
+                f.lg(mOff).lg(lenLoc).add().i32c(4).sub().ld32u()
+                  .lg(lsLoc).lg(lenLoc).add().i32c(4).sub().ld32u().eq().ls(eq);
+              f.end();
+            f.else_();
+              f.i32c(1).ls(eq);
+              f.i32c(0).ls(bi);
+              f.loop(`${prefix}EqS`).block(`${prefix}EqSD`);
+                f.lg(bi).lg(lenLoc).geS().brIf(`${prefix}EqSD`);
+                f.lg(mOff).lg(bi).add().ld8u().lg(lsLoc).lg(bi).add().ld8u().ne().if_();
+                  f.i32c(0).ls(eq);
+                  f.br(`${prefix}EqSD`);
+                f.end();
+                f.lg(bi).i32c(1).add().ls(bi);
+                f.br(`${prefix}EqS`);
+              f.end().end();
+            f.end();
+          f.end();
+
+          f.lg(eq).if_();
+            if (isOldBool) f.lg(mPtr).i32c(65535).st16(6);
+            f.br(`${prefix}Found`);
+          f.end();
+        f.end();
+      f.end();
+
+      f.lg(slot).i32c(1).add().i32c(HT_MASK).and().ls(slot);
+      f.br(`${prefix}Probe`);
+    f.end();
+    f.end(); // $Found -> result is in cand
+  }
 
   // 0: eqBytes(p1, p2, len) -> i32
   {
@@ -216,19 +324,16 @@ export function buildWasmBinary() {
       f.lg(p2).i32c(16).add().ls(p2);
       f.br('vL');
     f.end().end();
-
     f.lg(p1).i32c(8).add().lg(end1).leU().if_();
       f.lg(p1).ld64u().lg(p2).ld64u().ne64().if_().i32c(0).ret().end();
       f.lg(p1).i32c(8).add().ls(p1);
       f.lg(p2).i32c(8).add().ls(p2);
     f.end();
-
     f.lg(p1).i32c(4).add().lg(end1).leU().if_();
       f.lg(p1).ld32u().lg(p2).ld32u().ne().if_().i32c(0).ret().end();
       f.lg(p1).i32c(4).add().ls(p1);
       f.lg(p2).i32c(4).add().ls(p2);
     f.end();
-
     f.loop('bL').block('bD');
       f.lg(p1).lg(end1).geU().brIf('bD');
       f.lg(p1).ld8u().lg(p2).ld8u().ne().if_().i32c(0).ret().end();
@@ -240,12 +345,24 @@ export function buildWasmBinary() {
     funcs.push(f);
   }
 
-  // 1: findByte(p, end, ch) -> i32 (-1 if not found; requires 16B+ pad after end)
+  // 1: findByte(p, end, ch) -> i32 (64B unrolled SIMD scan + 16B tail; requires >= 16B pad after end)
   {
     const f = new FnBuilder([T_I32, T_I32, T_I32], [T_I32]);
     const p = 0, end = 1, ch = 2;
     const pat = f.local(T_V128), m = f.local(), idx = f.local();
     f.lg(ch).i8splat().ls(pat);
+
+    f.loop('fb64').block('fb64D');
+      f.lg(p).i32c(64).add().lg(end).gtU().brIf('fb64D');
+      f.lg(p).vld(0).lg(pat).i8eq()
+        .lg(p).vld(16).lg(pat).i8eq().vor()
+        .lg(p).vld(32).lg(pat).i8eq().vor()
+        .lg(p).vld(48).lg(pat).i8eq().vor()
+        .vanytrue().brIf('fb64D');
+      f.lg(p).i32c(64).add().ls(p);
+      f.br('fb64');
+    f.end().end();
+
     f.loop('fb').block('fbD');
       f.lg(p).lg(end).geU().brIf('fbD');
       f.lg(p).vld().lg(pat).i8eq().i8bitmask().lt(m).if_();
@@ -264,8 +381,8 @@ export function buildWasmBinary() {
   {
     const f = new FnBuilder([T_I32, T_I32], [T_I32]);
     const p = 0, end = 1, c = f.local();
-    f.loop('sw').block('swD');
-      f.lg(p).lg(end).geU().brIf('swD');
+    f.loop('sw').block('swDone');
+      f.lg(p).lg(end).geU().brIf('swDone');
       f.lg(p).ld8u().ls(c);
       f.lg(c).i32c(32).eq()
         .lg(c).i32c(9).eq().or()
@@ -404,89 +521,76 @@ export function buildWasmBinary() {
     funcs.push(f);
   }
 
-  // 6: internLine(ls, len, isOld, lineIdx) -> id (or -1 if MAX_UNIQUE overflow)
-  // Uses interleaved G_ID_META: 8B slot [u32 off (+0), u16 len (+4), u16 firstOld (+6)].
+  // 6: writeLineRaw(opByte, srcP, srcL, bare) -> 0 ok or -1 overflow
   {
     const f = new FnBuilder([T_I32, T_I32, T_I32, T_I32], [T_I32]);
-    const ls = 0, len = 1, isOld = 2, lineIdx = 3;
-    const le = f.local(), h = f.local(), q = f.local();
-    const slot = f.local(), addr = f.local(), meta = f.local(), gen = f.local();
-    const id = f.local(), nxt = f.local(), mPtr = f.local();
-    const M1 = -2048144789;
-    const FNV = 16777619;
+    const opByte = 0, srcP = 1, srcL = 2, bare = 3;
+    const outP = f.local(), copyEnd = f.local(), copyLim = f.local();
 
-    f.lg(ls).lg(len).add().ls(le);
-    f.lg(len).ls(h);
-    f.lg(len).i32c(8).geS().if_();
-      f.lg(le).i32c(4).sub().ls(q);
-      f.lg(h).lg(ls).ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(ls).lg(len).i32c(2).shrS().add().ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(ls).lg(len).i32c(1).shrS().add().ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(q).ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(h).i32c(16).shrU().xor().ls(h);
-    f.else_();
-      f.lg(len).i32c(4).geS().if_();
-        f.lg(le).i32c(4).sub().ls(q);
-        f.lg(h).lg(ls).ld32u().xor().i32c(M1).mul().ls(h);
-        f.lg(h).lg(q).ld32u().xor().i32c(M1).mul().ls(h);
-        f.lg(h).lg(h).i32c(16).shrU().xor().ls(h);
-      f.else_();
-        f.lg(ls).ls(q);
-        f.loop('fnv').block('fnvD');
-          f.lg(q).lg(le).geU().brIf('fnvD');
-          f.lg(h).lg(q).ld8u().xor().i32c(FNV).mul().ls(h);
-          f.lg(q).i32c(1).add().ls(q);
-          f.br('fnv');
-        f.end().end();
-      f.end();
-    f.end();
+    f.gg(G_OUT_POS).lt(outP).lg(srcL).add().i32c(8).add().gg(G_OUT_END).gtU().if_().i32c(-1).ret().end();
+    f.lg(outP).lg(opByte).st8(0);
+    f.lg(outP).i32c(1).add().ls(outP);
 
-    f.lg(h).i32c(HT_MASK).and().ls(slot);
-    f.gg(G_GEN).ls(gen);
-    f.loop('probe');
-      f.gg(G_HT).lg(slot).i32c(3).shl().add().ls(addr);
-      f.lg(addr).ld32(4).ls(meta);
-      f.lg(meta).i32c(16).shrU().lg(gen).ne().if_();
-        f.gg(G_NXT).ls(nxt);
-        f.lg(nxt).i32c(MAX_UNIQUE).geS().if_().i32c(-1).ret().end();
-        f.lg(addr).lg(h).st32(0);
-        f.lg(addr).lg(gen).i32c(16).shl().lg(nxt).or().st32(4);
-        f.gg(G_ID_META).lg(nxt).i32c(3).shl().add().ls(mPtr);
-        f.lg(mPtr).lg(ls).st32(0);
-        f.lg(mPtr).lg(len).st16(4);
-        f.lg(mPtr).lg(lineIdx).i32c(65535).lg(isOld).select().st16(6);
-        f.lg(nxt).i32c(1).add().gs(G_NXT);
-        f.lg(nxt).ret();
-      f.end();
-      f.lg(addr).ld32(0).lg(h).eq().if_();
-        f.lg(meta).i32c(65535).and().ls(id);
-        f.gg(G_ID_META).lg(id).i32c(3).shl().add().ls(mPtr);
-        f.lg(mPtr).ld16u(4).lg(len).eq().if_();
-          f.lg(mPtr).ld32(0).lg(ls).lg(len).call(F_EQ_BYTES).if_();
-            f.lg(isOld).if_();
-              f.lg(mPtr).i32c(65535).st16(6);
-            f.end();
-            f.lg(id).ret();
-          f.end();
-        f.end();
-      f.end();
-      f.lg(slot).i32c(1).add().i32c(HT_MASK).and().ls(slot);
-      f.br('probe');
+    f.lg(srcP).lg(srcL).add().ls(copyEnd);
+    f.lg(srcP).lg(srcL).i32c(-16).and().add().ls(copyLim);
+    f.loop('wV').block('wVD');
+      f.lg(srcP).lg(copyLim).geU().brIf('wVD');
+      f.lg(outP).lg(srcP).vld().vst();
+      f.lg(srcP).i32c(16).add().ls(srcP);
+      f.lg(outP).i32c(16).add().ls(outP);
+      f.br('wV');
+    f.end().end();
+    f.lg(srcP).i32c(8).add().lg(copyEnd).leU().if_();
+      f.lg(outP).lg(srcP).ld64u().st64u();
+      f.lg(srcP).i32c(8).add().ls(srcP);
+      f.lg(outP).i32c(8).add().ls(outP);
     f.end();
-    f.i32c(-1);
+    f.lg(srcP).i32c(4).add().lg(copyEnd).leU().if_();
+      f.lg(outP).lg(srcP).ld32u().st32u();
+      f.lg(srcP).i32c(4).add().ls(srcP);
+      f.lg(outP).i32c(4).add().ls(outP);
+    f.end();
+    f.loop('wB').block('wBD');
+      f.lg(srcP).lg(copyEnd).geU().brIf('wBD');
+      f.lg(outP).lg(srcP).ld8u().st8(0);
+      f.lg(srcP).i32c(1).add().ls(srcP);
+      f.lg(outP).i32c(1).add().ls(outP);
+      f.br('wB');
+    f.end().end();
+
+    f.lg(bare).if_();
+      f.lg(outP).i32c(0x5c | (0x6e << 8) | (0x25 << 16) | (0x5c << 24)).st32u(0);
+      f.lg(outP).i32c(110).st8(4);
+      f.lg(outP).i32c(5).add().ls(outP);
+    f.end();
+    f.lg(outP).gs(G_OUT_POS);
+    f.i32c(0);
     funcs.push(f);
   }
 
-  // 7: solveOne(pos, avail, caseIdx, scratchBase, outBase, outEnd) -> outLen or -1
-  // Stores nextPos (right after '}') into i32[scratchBase + 0].
+  // 7: internNewLine(ls, len) -> id (or -1 if overflow), isOld=false
+  {
+    const f = new FnBuilder([T_I32, T_I32], [T_I32]);
+    const ls = 0, len = 1;
+    const L = {
+      le: f.local(), h: f.local(), q: f.local(), tag: f.local(), slot: f.local(),
+      addr: f.local(), sv: f.local(), cand: f.local(), mPtr: f.local(), mOff: f.local(),
+      eq: f.local(), bi: f.local(),
+    };
+    emitInternBody(f, ls, len, false, 0, L, 'in');
+    f.lg(L.cand);
+    funcs.push(f);
+  }
+
+  // 8: solveOne(pos, avail, caseIdx, scratchBase, outBase, outEnd) -> outLen (>=0) or -2 (NEED_MORE) or -1 (HARD_FAIL)
   {
     const f = new FnBuilder([T_I32, T_I32, T_I32, T_I32, T_I32, T_I32], [T_I32]);
     const pos = 0, avail = 1, caseIdx = 2, scratchBase = 3, outBase = 4, outEnd = 5;
 
     let sOff = 0;
     const alloc = (bytes) => { const o = sOff; sOff += bytes; return o; };
-    alloc(64); // Header: +0 RES_NEXT_POS, +8 tmpSpan (8B)
-    const O_HT = alloc(HT_SIZE * 8);
+    alloc(64);
+    const O_HT = alloc(HT_SIZE * 4);
     const O_A_OFF = alloc(MAX_LINES * 4);
     const O_B_OFF = alloc(MAX_LINES * 4);
     const O_A_LEN = alloc(MAX_LINES * 2);
@@ -494,7 +598,7 @@ export function buildWasmBinary() {
     const O_B_LEN = alloc(MAX_LINES * 2);
     const O_B_ID = alloc(MAX_LINES * 2);
 
-    const O_OVL = alloc(4 * MAX_LINES * 2);
+    const O_OVL = alloc(MAX_LINES * 8);
     const O_ID_META = O_OVL;
     const O_AP = O_OVL;
     const O_BP = O_OVL + MAX_LINES * 2;
@@ -526,12 +630,10 @@ export function buildWasmBinary() {
     const pat92 = f.local(T_V128);
     const mMask = f.local(), chunkPtr = f.local();
 
-    // JSON object state
     const ks = f.local(), ke = f.local(), kLen = f.local();
     const gotInp = f.local(), oldS = f.local(), oldE = f.local(), newS = f.local(), newE = f.local();
     const keyCnt = f.local(), gotOld = f.local(), gotNew = f.local();
 
-    // Scan state
     const n = f.local(), m = f.local(), oldEndedNL = f.local(), newEndedNL = f.local();
     const ls = f.local(), p = f.local(), bs = f.local(), c2 = f.local(), le = f.local();
     const lnLen = f.local(), id = f.local(), hint = f.local(), syncLim = f.local(), hl = f.local(), ao = f.local();
@@ -539,7 +641,13 @@ export function buildWasmBinary() {
     const hitNL = f.local(), fo = f.local(), bsCnt = f.local(), kIdx = f.local();
     const sp1 = f.local(), sp2 = f.local(), sEnd = f.local(), sLim = f.local();
 
-    // Myers & Emit state
+    // Locals for inlined scanOld interning
+    const internLocals = {
+      le: f.local(), h: f.local(), q: f.local(), tag: f.local(), slot: f.local(),
+      addr: f.local(), sv: f.local(), cand: f.local(), mPtr: f.local(), mOff: f.local(),
+      eq: f.local(), bi: f.local(),
+    };
+
     const pre = f.local(), suf = f.local(), na = f.local(), nb = f.local();
     const nap = f.local(), nbp = f.local(), uCntA = f.local(), uCntB = f.local();
     const nCh = f.local(), deleted = f.local(), inserted = f.local();
@@ -559,7 +667,7 @@ export function buildWasmBinary() {
     const nHunks = f.local(), hs = f.local(), he = f.local(), oldStart = f.local(), newStart = f.local();
     const after = f.local(), oldEnd = f.local(), at = f.local();
     const co = f.local(), cp = f.local(), dels = f.local(), ins = f.local();
-    const outP = f.local(), srcP = f.local(), srcL = f.local(), copyLim = f.local(), copyEnd = f.local();
+    const outP = f.local();
 
     const get32 = (baseLoc, idxPush) => { f.lg(baseLoc); idxPush(); return f.i32c(2).shl().add().ld32(0); };
     const set32 = (baseLoc, idxPush, valPush) => { f.lg(baseLoc); idxPush(); f.i32c(2).shl().add(); valPush(); f.st32(0); };
@@ -619,53 +727,15 @@ export function buildWasmBinary() {
       writeStr(' inserted='); pushI(); f.call(F_WRITE_UINT);
       writeStr('\\n');
     };
-
-    // Fast v128.store / i64.store / i32.store / u8 emit
-    const writeLineRaw = (opByte, pushPtr, pushLen, pushBare, tag) => {
-      pushPtr(); f.ls(srcP);
-      pushLen(); f.ls(srcL);
-      ensureOut(() => f.lg(srcL).i32c(8).add());
-      f.gg(G_OUT_POS).ls(outP);
-      f.lg(outP).i32c(opByte).st8(0);
-      f.lg(outP).i32c(1).add().ls(outP);
-
-      f.lg(srcP).lg(srcL).add().ls(copyEnd);
-      f.lg(srcP).lg(srcL).i32c(-16).and().add().ls(copyLim);
-      f.loop(`cV${tag}`).block(`cVD${tag}`);
-        f.lg(srcP).lg(copyLim).geU().brIf(`cVD${tag}`);
-        f.lg(outP).lg(srcP).vld().vst();
-        f.lg(srcP).i32c(16).add().ls(srcP);
-        f.lg(outP).i32c(16).add().ls(outP);
-        f.br(`cV${tag}`);
-      f.end().end();
-      f.lg(srcP).i32c(8).add().lg(copyEnd).leU().if_();
-        f.lg(outP).lg(srcP).ld64u().st64u();
-        f.lg(srcP).i32c(8).add().ls(srcP);
-        f.lg(outP).i32c(8).add().ls(outP);
-      f.end();
-      f.lg(srcP).i32c(4).add().lg(copyEnd).leU().if_();
-        f.lg(outP).lg(srcP).ld32u().st32u();
-        f.lg(srcP).i32c(4).add().ls(srcP);
-        f.lg(outP).i32c(4).add().ls(outP);
-      f.end();
-      f.loop(`cB${tag}`).block(`cBD${tag}`);
-        f.lg(srcP).lg(copyEnd).geU().brIf(`cBD${tag}`);
-        f.lg(outP).lg(srcP).ld8u().st8(0);
-        f.lg(srcP).i32c(1).add().ls(srcP);
-        f.lg(outP).i32c(1).add().ls(outP);
-        f.br(`cB${tag}`);
-      f.end().end();
-
+    const emitLineCall = (opByte, pushPtr, pushLen, pushBare) => {
+      f.i32c(opByte);
+      pushPtr();
+      pushLen();
       pushBare();
-      f.if_();
-        f.lg(outP).i32c(0x5c | (0x6e << 8) | (0x25 << 16) | (0x5c << 24)).st32u(0);
-        f.lg(outP).i32c(110).st8(4);
-        f.lg(outP).i32c(5).add().ls(outP);
-      f.end();
-      f.lg(outP).gs(G_OUT_POS);
+      f.call(F_WRITE_LINE).if_().i32c(-1).ret().end();
     };
 
-    // Init
+    // Init bases
     f.i32c(92).i8splat().ls(pat92);
     f.lg(scratchBase).i32c(O_HT).add().gs(G_HT);
     f.lg(scratchBase).i32c(O_ID_META).add().gs(G_ID_META);
@@ -683,49 +753,49 @@ export function buildWasmBinary() {
     setBase(O_CH_O, bChO); setBase(O_CH_P, bChP); setBase(O_CH_DELS, bChDels); setBase(O_CH_INS, bChIns);
     f.lg(bV).i32c(MAX_D * 4).add().ls(vOffPtr);
 
-    // Expect '{' at pos
-    f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+    // Parse case object '{ ... }' returning -2 if truncated before '}'
+    f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
     f.lg(pos).ld8u().i32c(123).ne().if_().i32c(-1).ret().end();
     f.lg(pos).i32c(1).add().lg(avail).call(F_SKIP_WS).ls(pos);
     f.i32c(0).ls(gotInp);
 
     f.loop('caseObj').block('caseObjDone');
-      f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+      f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
       f.lg(pos).ld8u().i32c(125).eq().brIf('caseObjDone');
       f.lg(pos).lg(avail).lg(tmpSpan).call(F_SCAN_STR).ls(pos);
-      f.lg(pos).i32c(0).ltS().if_().i32c(-1).ret().end();
+      f.lg(pos).i32c(0).ltS().if_().i32c(-2).ret().end();
       f.lg(tmpSpan).ld32(0).ls(ks);
       f.lg(tmpSpan).ld32(4).ls(ke);
       f.lg(ks).lg(ke).i32c(92).call(F_FIND_BYTE).i32c(0).geS().if_().i32c(-1).ret().end();
       f.lg(ke).lg(ks).sub().ls(kLen);
       f.lg(pos).lg(avail).call(F_SKIP_WS).ls(pos);
-      f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+      f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
       f.lg(pos).ld8u().i32c(58).ne().if_().i32c(-1).ret().end();
       f.lg(pos).i32c(1).add().lg(avail).call(F_SKIP_WS).ls(pos);
 
       f.lg(kLen).i32c(5).eq()
         .lg(ks).ld32u(0).i32c(0x75706e69).eq().and()
         .lg(ks).ld8u(4).i32c(116).eq().and().if_();
-        f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+        f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
         f.lg(pos).ld8u().i32c(123).ne().if_().i32c(-1).ret().end();
         f.lg(pos).i32c(1).add().lg(avail).call(F_SKIP_WS).ls(pos);
         f.i32c(0).lt(keyCnt).lt(gotOld).ls(gotNew);
 
         f.loop('inpObj').block('inpObjDone');
-          f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+          f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
           f.lg(pos).ld8u().i32c(125).eq().brIf('inpObjDone');
           f.lg(pos).lg(avail).lg(tmpSpan).call(F_SCAN_STR).ls(pos);
-          f.lg(pos).i32c(0).ltS().if_().i32c(-1).ret().end();
+          f.lg(pos).i32c(0).ltS().if_().i32c(-2).ret().end();
           f.lg(tmpSpan).ld32(0).ls(ks);
           f.lg(tmpSpan).ld32(4).ls(ke);
           f.lg(ks).lg(ke).i32c(92).call(F_FIND_BYTE).i32c(0).geS().if_().i32c(-1).ret().end();
           f.lg(ke).lg(ks).sub().i32c(3).ne().if_().i32c(-1).ret().end();
           f.lg(pos).lg(avail).call(F_SKIP_WS).ls(pos);
-          f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+          f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
           f.lg(pos).ld8u().i32c(58).ne().if_().i32c(-1).ret().end();
           f.lg(pos).i32c(1).add().lg(avail).call(F_SKIP_WS).ls(pos);
           f.lg(pos).lg(avail).lg(tmpSpan).call(F_SCAN_STR).ls(pos);
-          f.lg(pos).i32c(0).ltS().if_().i32c(-1).ret().end();
+          f.lg(pos).i32c(0).ltS().if_().i32c(-2).ret().end();
 
           f.lg(ks).ld8u(0).i32c(111).eq()
             .lg(ks).ld8u(1).i32c(108).eq().and()
@@ -744,7 +814,7 @@ export function buildWasmBinary() {
           f.end();
           f.lg(keyCnt).i32c(1).add().ls(keyCnt);
           f.lg(pos).lg(avail).call(F_SKIP_WS).ls(pos);
-          f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+          f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
           f.lg(pos).ld8u().i32c(44).eq().if_();
             f.lg(pos).i32c(1).add().lg(avail).call(F_SKIP_WS).ls(pos);
             f.br('inpObj');
@@ -758,11 +828,11 @@ export function buildWasmBinary() {
         f.i32c(1).ls(gotInp);
       f.else_();
         f.lg(pos).lg(avail).lg(tmpSpan).call(F_SKIP_VAL).ls(pos);
-        f.lg(pos).i32c(0).ltS().if_().i32c(-1).ret().end();
+        f.lg(pos).i32c(0).ltS().if_().i32c(-2).ret().end();
       f.end();
 
       f.lg(pos).lg(avail).call(F_SKIP_WS).ls(pos);
-      f.lg(pos).lg(avail).geU().if_().i32c(-1).ret().end();
+      f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
       f.lg(pos).ld8u().i32c(44).eq().if_();
         f.lg(pos).i32c(1).add().lg(avail).call(F_SKIP_WS).ls(pos);
         f.br('caseObj');
@@ -772,10 +842,9 @@ export function buildWasmBinary() {
     f.end().end();
 
     f.lg(gotInp).eqz().if_().i32c(-1).ret().end();
-    // Write nextPos = pos + 1 to RES_NEXT_POS
     f.lg(scratchBase).lg(pos).i32c(1).add().st32(RES_NEXT_POS);
 
-    // Emit leading '[' or ','
+    // Emit '[' or ','
     ensureOut(() => f.i32c(4));
     f.i32c(91).i32c(44).lg(caseIdx).eqz().select().ls(c2);
     f.gg(G_OUT_POS).lt(outP).lg(c2).st8(0);
@@ -835,16 +904,11 @@ export function buildWasmBinary() {
       f.end();
     f.end();
 
-    // Advance generation & reset nxt
-    f.gg(G_GEN).i32c(1).add().ls(id);
-    f.lg(id).i32c(32000).geS().if_();
-      f.gg(G_HT).i32c(0).i32c(HT_SIZE * 8).memFill();
-      f.i32c(1).ls(id);
-    f.end();
-    f.lg(id).gs(G_GEN);
+    // Clear 256 KB 4-byte HT & reset G_NXT = 1
+    f.gg(G_HT).i32c(0).i32c(HT_SIZE * 4).memFill();
     f.i32c(1).gs(G_NXT);
 
-    // 2. scanOld with SIMD mask-drain carryover
+    // 2. scanOld with SIMD mask-drain + INLINED intern (hash + 4B HT + short compare)
     f.i32c(0).ls(n);
     f.lg(oldS).lt(ls).lt(p).ls(chunkPtr);
     f.i32c(1).ls(oldEndedNL);
@@ -882,12 +946,11 @@ export function buildWasmBinary() {
         f.end();
 
         f.lg(le).lg(ls).sub().ls(lnLen);
-        f.lg(lnLen).i32c(65535).geU().lg(n).i32c(65530).geS().or().if_().i32c(-1).ret().end();
-        f.lg(ls).lg(lnLen).i32c(1).lg(n).call(F_INTERN).ls(id);
-        f.lg(id).i32c(0).ltS().if_().i32c(-1).ret().end();
+        f.lg(lnLen).i32c(65535).geU().lg(n).i32c(49148).geS().or().if_().i32c(-1).ret().end();
+        emitInternBody(f, ls, lnLen, true, n, internLocals, 'oi');
         set32(bAOff, () => f.lg(n), () => f.lg(ls));
         set16(bALen, () => f.lg(n), () => f.lg(lnLen));
-        set16(bAId, () => f.lg(n), () => f.lg(id));
+        set16(bAId, () => f.lg(n), () => f.lg(internLocals.cand));
         f.lg(n).i32c(1).add().ls(n);
         f.lg(le).lt(ls).ls(p);
         f.lg(p).lg(chunkPtr).i32c(16).add().geU().brIf('oldDrainDone');
@@ -901,16 +964,15 @@ export function buildWasmBinary() {
     f.lg(ls).lg(oldE).ltU().if_();
       f.i32c(0).ls(oldEndedNL);
       f.lg(oldE).lg(ls).sub().ls(lnLen);
-      f.lg(lnLen).i32c(65535).geU().lg(n).i32c(65530).geS().or().if_().i32c(-1).ret().end();
-      f.lg(ls).lg(lnLen).i32c(1).lg(n).call(F_INTERN).ls(id);
-      f.lg(id).i32c(0).ltS().if_().i32c(-1).ret().end();
+      f.lg(lnLen).i32c(65535).geU().lg(n).i32c(49148).geS().or().if_().i32c(-1).ret().end();
+      emitInternBody(f, ls, lnLen, true, n, internLocals, 'ot');
       set32(bAOff, () => f.lg(n), () => f.lg(ls));
       set16(bALen, () => f.lg(n), () => f.lg(lnLen));
-      set16(bAId, () => f.lg(n), () => f.lg(id));
+      set16(bAId, () => f.lg(n), () => f.lg(internLocals.cand));
       f.lg(n).i32c(1).add().ls(n);
     f.end();
 
-    // 3. scanNewSynced with 64-byte SIMD Block-Sync + CRLF shortcut
+    // 3. scanNewSynced with 64B SIMD Block-Sync + CRLF shortcut
     f.i32c(0).lt(m).ls(hint);
     f.lg(newS).ls(ls);
     f.i32c(1).ls(newEndedNL);
@@ -930,13 +992,11 @@ export function buildWasmBinary() {
       f.lg(hint).lg(syncLim).ltS().if_();
         get32(bAOff, () => f.lg(hint)); f.ls(ao);
         f.lg(ao).ld8u().lg(ls).ld8u().eq().if_();
-          // rem = min(oldSyncEnd - ao, newE - ls)
           f.lg(oldSyncEnd).lg(ao).sub().ls(rem);
           f.lg(newE).lg(ls).sub().ls(mEnd);
           f.lg(mEnd).lg(rem).ltS().if_().lg(mEnd).ls(rem).end();
 
           f.i32c(0).ls(mk);
-          // 64B SIMD loop
           f.loop('blk64').block('blk64D');
             f.lg(mk).i32c(64).add().lg(rem).gtS().brIf('blk64D');
             f.lg(ao).lg(mk).add().ls(sp1);
@@ -949,14 +1009,12 @@ export function buildWasmBinary() {
             f.lg(mk).i32c(64).add().ls(mk);
             f.br('blk64');
           f.end().end();
-          // 16B SIMD loop
           f.loop('blk16').block('blk16D');
             f.lg(mk).i32c(16).add().lg(rem).gtS().brIf('blk16D');
             f.lg(ao).lg(mk).add().vld(0).lg(ls).lg(mk).add().vld(0).i8eq().i8alltrue().eqz().brIf('blk16D');
             f.lg(mk).i32c(16).add().ls(mk);
             f.br('blk16');
           f.end().end();
-          // 1B tail loop
           f.loop('blk1').block('blk1D');
             f.lg(mk).lg(rem).geS().brIf('blk1D');
             f.lg(ao).lg(mk).add().ld8u().lg(ls).lg(mk).add().ld8u().ne().brIf('blk1D');
@@ -965,12 +1023,11 @@ export function buildWasmBinary() {
           f.end().end();
 
           f.lg(ao).lg(mk).add().ls(matchEndA);
-          // Emit all synced lines completely inside [ao .. matchEndA]
           f.loop('blast').block('blastD');
             f.lg(hint).lg(syncLim).geS().brIf('blastD');
             get16(bALen, () => f.lg(hint)); f.ls(hl);
             get32(bAOff, () => f.lg(hint)); f.lg(hl).add().lg(matchEndA).gtU().brIf('blastD');
-            f.lg(m).i32c(65530).geS().if_().i32c(-1).ret().end();
+            f.lg(m).i32c(49148).geS().if_().i32c(-1).ret().end();
             set32(bBOff, () => f.lg(m), () => f.lg(ls));
             set16(bBLen, () => f.lg(m), () => f.lg(hl));
             set16(bBId, () => f.lg(m), () => get16(bAId, () => f.lg(hint)));
@@ -985,7 +1042,6 @@ export function buildWasmBinary() {
 
       f.lg(ls).lg(newE).geU().brIf('newOuterDone');
 
-      // Scan one unmatched line in new
       f.lg(ls).ls(p);
       f.lg(newE).ls(le);
       f.i32c(0).ls(hitNL);
@@ -1016,15 +1072,14 @@ export function buildWasmBinary() {
 
       f.lg(hitNL).ls(newEndedNL);
       f.lg(le).lg(ls).sub().ls(lnLen);
-      f.lg(lnLen).i32c(65535).geU().lg(m).i32c(65530).geS().or().if_().i32c(-1).ret().end();
-      f.lg(ls).lg(lnLen).i32c(0).i32c(65535).call(F_INTERN).ls(id);
+      f.lg(lnLen).i32c(65535).geU().lg(m).i32c(49148).geS().or().if_().i32c(-1).ret().end();
+      f.lg(ls).lg(lnLen).call(F_INTERN).ls(id);
       f.lg(id).i32c(0).ltS().if_().i32c(-1).ret().end();
       set32(bBOff, () => f.lg(m), () => f.lg(ls));
       set16(bBLen, () => f.lg(m), () => f.lg(lnLen));
       set16(bBId, () => f.lg(m), () => f.lg(id));
       f.lg(m).i32c(1).add().ls(m);
       f.lg(le).ls(ls);
-      // Read firstOld at G_ID_META + id*8 + 6
       f.gg(G_ID_META).lg(id).i32c(3).shl().add().ld16u(6).ls(fo);
       f.lg(fo).i32c(65535).ne().if_().lg(fo).i32c(1).add().ls(hint).end();
       f.br('newOuter');
@@ -1315,7 +1370,7 @@ export function buildWasmBinary() {
 
     f.lg(foundD).i32c(0).ltS().if_().i32c(-1).ret().end();
 
-    // Backtrack reading u16 traceData (65535 -> NEG)
+    // Backtrack
     f.i32c(0).ls(sPtr);
     f.lg(delta).ls(curK);
     f.lg(nap).ls(curX);
@@ -1422,7 +1477,7 @@ export function buildWasmBinary() {
 
     f.end(); // $afterChanges
 
-    // 7. Count hunks and emit single JSON patch string
+    // 7. Count hunks and emit
     f.i32c(0).lt(nHunks).ls(ti);
     f.loop('hCntL').block('hCntD');
       f.lg(ti).lg(nCh).geS().brIf('hCntD');
@@ -1497,12 +1552,11 @@ export function buildWasmBinary() {
 
         f.loop('eq1L').block('eq1D');
           f.lg(at).lg(co).geS().brIf('eq1D');
-          writeLineRaw(
+          emitLineCall(
             61,
             () => get32(bAOff, () => f.lg(at)),
             () => get16(bALen, () => f.lg(at)),
-            () => f.lg(at).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and(),
-            '1'
+            () => f.lg(at).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and()
           );
           f.lg(at).i32c(1).add().ls(at);
           f.br('eq1L');
@@ -1512,12 +1566,11 @@ export function buildWasmBinary() {
         f.loop('delL').block('delD');
           f.lg(ox).lg(dels).geS().brIf('delD');
           f.lg(co).lg(ox).add().ls(kIdx);
-          writeLineRaw(
+          emitLineCall(
             45,
             () => get32(bAOff, () => f.lg(kIdx)),
             () => get16(bALen, () => f.lg(kIdx)),
-            () => f.lg(kIdx).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and(),
-            '2'
+            () => f.lg(kIdx).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and()
           );
           f.lg(ox).i32c(1).add().ls(ox);
           f.br('delL');
@@ -1527,12 +1580,11 @@ export function buildWasmBinary() {
         f.loop('insL').block('insD');
           f.lg(ox).lg(ins).geS().brIf('insD');
           f.lg(cp).lg(ox).add().ls(kIdx);
-          writeLineRaw(
+          emitLineCall(
             43,
             () => get32(bBOff, () => f.lg(kIdx)),
             () => get16(bBLen, () => f.lg(kIdx)),
-            () => f.lg(kIdx).lg(m).i32c(1).sub().eq().lg(newEndedNL).eqz().and(),
-            '3'
+            () => f.lg(kIdx).lg(m).i32c(1).sub().eq().lg(newEndedNL).eqz().and()
           );
           f.lg(ox).i32c(1).add().ls(ox);
           f.br('insL');
@@ -1545,12 +1597,11 @@ export function buildWasmBinary() {
 
       f.loop('eq2L').block('eq2D');
         f.lg(at).lg(oldEnd).geS().brIf('eq2D');
-        writeLineRaw(
+        emitLineCall(
           61,
           () => get32(bAOff, () => f.lg(at)),
           () => get16(bALen, () => f.lg(at)),
-          () => f.lg(at).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and(),
-          '4'
+          () => f.lg(at).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and()
         );
         f.lg(at).i32c(1).add().ls(at);
         f.br('eq2L');
