@@ -1,17 +1,21 @@
-// WebAssembly SIMD (v128) + Bulk Memory generator for streaming exact makefun-diff (v4).
-// Optimizations vs v3:
-//  - Compact 6.39 MiB total footprint (3.25 MiB sliding input, 2.14 MiB scratch, 1.0 MiB output)
-//  - 256 KB L2-resident 4-byte tagged hash table (zero G_GEN)
-//  - Fully inlined hash + 4B HT probe + short-line u64/u32 compare inside scanOld (~135k fewer calls)
-//  - 64-byte unrolled v128.or + v128.any_true quote/escape scanner
-//  - Shared F_WRITE_LINE helper (-2.5 KB smaller bytecode for faster Liftoff compile)
-//  - Distinguishes -2 (NEED_MORE truncated input chunk) vs -1 (HARD_FAIL fallback)
+// WebAssembly SIMD (v128) + i64 + Bulk Memory generator for streaming exact makefun-diff (v6).
+// Optimizations vs v5:
+//  - Zero-Cold-Page Reuse (5.95 MiB total, ~115 fewer OS/gVisor page faults):
+//    * O_HT_OR_STRIP (576.5 KB): Phase A 256 KB HT reused in Phase B as tightly packed Ap/Bp/mapA/mapB/uPrefA/uPrefB
+//    * O_ID_META_OR_MYERS (400 KB): Phase A idMeta reused in Phase C as V/trOff/trK0/trData/snakes/ch
+//    * Eliminated O_CNT_AB (192 KB) completely
+//  - Packed 8-byte idMeta {u32 offLen (off | len<<22), u16 stateA, u16 cntB}:
+//    * HT hit in scanOld is a SINGLE st16(stateA=65535) store (zero load-add-store!)
+//    * Eliminates decPreL/decSufL and gives single-op branchless strip checks
+//  - Dual-16B (32B) v128 scanOld skipping empty chunks + 0x6e5c/0x6e5c725c fast LF/CRLF
+//  - Lookahead (+0/+1/+2/+3) Block-Sync + hoisted blast boundary in scanNewSynced
+//  - Wild-copy 16B v128 loop in F_EMIT_RUN + skip empty emit calls
 
 const NEG = -1073741824;
 const CONTEXT = 3;
 
-export const IN_CAP = 3407872;          // 3.25 MiB max single-case sliding buffer
-export const INIT_READ = 2359296;       // 2.25 MiB adaptive initial read
+export const IN_CAP = 3670016;          // 3.50 MiB (< 2^22 for packed 22-bit offLen)
+export const INIT_READ = 2686976;       // 2.56 MiB adaptive initial read (0 retries on practice)
 export const SCRATCH_BASE = IN_CAP + 64;
 export const RES_NEXT_POS = 0;
 
@@ -24,24 +28,22 @@ export const MAX_TRACE = 98304;
 export const MAX_SNAKES = 24576;
 export const MAX_CH = 8192;
 
+const HT_OR_STRIP_BYTES = 590336;       // Reused: Phase A 256 KB HT -> Phase B Ap/Bp/mapA/mapB/uPrefA/uPrefB
+const ID_META_OR_MYERS_BYTES = 409600;  // Reused: Phase A/B 384 KB idMeta -> Phase C 400 KB Myers+ch
+
 export const SCRATCH_BYTES =
   64 +                     // header (+0 RES_NEXT_POS, +8 tmpSpan)
-  HT_SIZE * 4 +            // 4-byte tagged ht: 256 KB
-  2 * MAX_LINES * 4 +      // aOff, bOff (u32): 384 KB
-  4 * MAX_LINES * 2 +      // aLen, aId, bLen, bId (u16): 384 KB
-  MAX_LINES * 8 +          // ovl: Phase A idMeta[id] {u32 off, u16 len, u16 firstOld} / Phase B {Ap,Bp,mapA,mapB} (384 KB)
-  4 * MAX_LINES * 2 +      // uPrefA, uPrefB, cntA, cntB (u16): 384 KB
-  (2 * MAX_D) * 4 +        // V (i32): 48 KB
-  (2 * MAX_D) * 4 +        // trOff, trK0 (i32): 48 KB
-  MAX_TRACE * 2 +          // trData (u16): 192 KB
-  MAX_SNAKES * 2 +         // snakes (u16): 48 KB
-  (4 * MAX_CH) * 2;        // chO, chP, chDels, chIns (u16): 64 KB
+  HT_OR_STRIP_BYTES +      // 576.5 KB
+  ID_META_OR_MYERS_BYTES + // 400 KB
+  MAX_LINES * 8 +          // aRec: {u32 off, u16 len, u16 id} (384 KB)
+  MAX_LINES * 8;           // bRec: {u32 off, u16 len, u16 id} (384 KB)
 
 export const OUT_BASE = (SCRATCH_BASE + SCRATCH_BYTES + 64) & ~63;
-export const OUT_CAP = 1048576;         // 1.0 MiB single-case output buffer
+export const OUT_CAP = 786432;          // 768 KB single-case output buffer
 export const TOTAL_BYTES = OUT_BASE + OUT_CAP;
 
 const T_I32 = 0x7f;
+const T_I64 = 0x7e;
 const T_V128 = 0x7b;
 const VOID = 0x40;
 
@@ -60,14 +62,25 @@ function uleb(v) {
 function sleb(v) {
   v = v | 0;
   const o = [];
-  let more = true;
-  while (more) {
-    let b = v & 127;
+  while (true) {
+    const b = v & 127;
     v >>= 7;
     const signBit = (b & 64) !== 0;
-    if ((v === 0 && !signBit) || (v === -1 && signBit)) more = false;
-    else b |= 128;
-    o.push(b);
+    if ((v === 0 && !signBit) || (v === -1 && signBit)) { o.push(b); break; }
+    o.push(b | 128);
+  }
+  return o;
+}
+
+function sleb64(v) {
+  v = BigInt.asIntN(64, BigInt(v));
+  const o = [];
+  while (true) {
+    const b = Number(v & 127n);
+    v >>= 7n;
+    const signBit = (b & 64) !== 0;
+    if ((v === 0n && !signBit) || (v === -1n && signBit)) { o.push(b); break; }
+    o.push(b | 128);
   }
   return o;
 }
@@ -99,6 +112,7 @@ class FnBuilder {
   }
 
   i32c(n) { this.code.push(0x41, ...sleb(n | 0)); return this; }
+  i64c(n) { this.code.push(0x42, ...sleb64(n)); return this; }
   lg(i) { this.code.push(0x20, ...uleb(i)); return this; }
   ls(i) { this.code.push(0x21, ...uleb(i)); return this; }
   lt(i) { this.code.push(0x22, ...uleb(i)); return this; }
@@ -110,11 +124,13 @@ class FnBuilder {
   ld64u(off = 0) { this.code.push(0x29, 0x00, ...uleb(off)); return this; }
   ld8u(off = 0) { this.code.push(0x2d, 0x00, ...uleb(off)); return this; }
   ld16u(off = 0) { this.code.push(0x2f, 0x01, ...uleb(off)); return this; }
+  ld16uu(off = 0) { this.code.push(0x2f, 0x00, ...uleb(off)); return this; }
   st32(off = 0) { this.code.push(0x36, 0x02, ...uleb(off)); return this; }
   st32u(off = 0) { this.code.push(0x36, 0x00, ...uleb(off)); return this; }
   st64u(off = 0) { this.code.push(0x37, 0x00, ...uleb(off)); return this; }
   st8(off = 0) { this.code.push(0x3a, 0x00, ...uleb(off)); return this; }
   st16(off = 0) { this.code.push(0x3b, 0x01, ...uleb(off)); return this; }
+  st16u(off = 0) { this.code.push(0x3b, 0x00, ...uleb(off)); return this; }
 
   vld(off = 0) { this.code.push(0xfd, 0x00, 0x00, ...uleb(off)); return this; }
   vst(off = 0) { this.code.push(0xfd, 0x0b, 0x00, ...uleb(off)); return this; }
@@ -173,6 +189,13 @@ class FnBuilder {
   shrS() { this.code.push(0x75); return this; }
   shrU() { this.code.push(0x76); return this; }
 
+  mul64() { this.code.push(0x7e); return this; }
+  xor64() { this.code.push(0x85); return this; }
+  shl64() { this.code.push(0x86); return this; }
+  shrU64() { this.code.push(0x88); return this; }
+  wrap64() { this.code.push(0xa7); return this; }
+  extU64() { this.code.push(0xad); return this; }
+
   encodeBody() {
     if (this.labels.length !== 0) throw new Error(`Unclosed WASM blocks: ${this.labels.join(',')}`);
     const groups = [];
@@ -193,8 +216,6 @@ export function buildWasmBinary() {
   const G_HT = nextGlobal++;
   const G_ID_META = nextGlobal++;
   const G_NXT = nextGlobal++;
-  const G_OUT_POS = nextGlobal++;
-  const G_OUT_END = nextGlobal++;
   const NUM_GLOBALS = nextGlobal;
 
   const F_EQ_BYTES = 0;
@@ -203,41 +224,36 @@ export function buildWasmBinary() {
   const F_SCAN_STR = 3;
   const F_SKIP_VAL = 4;
   const F_WRITE_UINT = 5;
-  const F_WRITE_LINE = 6;
+  const F_EMIT_RUN = 6;
   const F_INTERN = 7;
   const F_SOLVE_ONE = 8;
 
   const funcs = [];
 
-  // Shared macro for interning [ls..ls+len) into 4-byte tagged G_HT + interleaved G_ID_META
-  function emitInternBody(f, lsLoc, lenLoc, isOldBool, lineIdxLoc, L, prefix) {
-    const { le, h, q, tag, slot, addr, sv, cand, mPtr, mOff, eq, bi } = L;
+  // Shared intern macro using packed 8B idMeta {u32 offLen (off | len<<22), u16 stateA, u16 cntB}
+  function emitInternBody(f, lsLoc, lenLoc, mode, lineIdxLoc, L, prefix) {
+    const { le, h, q, tag, slot, addr, sv, cand, mPtr, mOffLen, mOff, eq, k64, w1, sh64, h64 } = L;
     const M1 = -2048144789;
-    const FNV = 16777619;
+    const K64_MUL = 0x9e3779b185ebca87n;
 
     f.lg(lsLoc).lg(lenLoc).add().ls(le);
-    f.lg(lenLoc).ls(h);
     f.lg(lenLoc).i32c(8).geS().if_();
-      f.lg(le).i32c(4).sub().ls(q);
-      f.lg(h).lg(lsLoc).ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(lsLoc).lg(lenLoc).i32c(2).shrS().add().ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(lsLoc).lg(lenLoc).i32c(1).shrS().add().ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(q).ld32u().xor().i32c(M1).mul().ls(h);
-      f.lg(h).lg(h).i32c(16).shrU().xor().ls(h);
+      f.lg(lsLoc).ld64u(0).ls(k64);
+      f.lg(le).i32c(8).sub().ld64u(0).ls(w1);
+      f.lg(lsLoc).lg(lenLoc).i32c(1).shrS().add().ld32u(0).ls(q);
+      f.lg(k64).lg(w1).i64c(K64_MUL).mul64().xor64().lt(h64);
+      f.lg(h64).i64c(32).shrU64().xor64().wrap64()
+        .lg(q).xor().lg(lenLoc).xor().i32c(M1).mul().lt(h)
+        .lg(h).i32c(16).shrU().xor().ls(h);
     f.else_();
-      f.lg(lenLoc).i32c(4).geS().if_();
-        f.lg(le).i32c(4).sub().ls(q);
-        f.lg(h).lg(lsLoc).ld32u().xor().i32c(M1).mul().ls(h);
-        f.lg(h).lg(q).ld32u().xor().i32c(M1).mul().ls(h);
-        f.lg(h).lg(h).i32c(16).shrU().xor().ls(h);
+      f.lg(lenLoc).eqz().if_();
+        f.i32c(0).ls(h);
       f.else_();
-        f.lg(lsLoc).ls(q);
-        f.loop(`${prefix}Fnv`).block(`${prefix}FnvD`);
-          f.lg(q).lg(le).geU().brIf(`${prefix}FnvD`);
-          f.lg(h).lg(q).ld8u().xor().i32c(FNV).mul().ls(h);
-          f.lg(q).i32c(1).add().ls(q);
-          f.br(`${prefix}Fnv`);
-        f.end().end();
+        f.i32c(8).lg(lenLoc).sub().i32c(3).shl().extU64().ls(sh64);
+        f.lg(lsLoc).ld64u(0).lg(sh64).shl64().lt(k64);
+        f.lg(k64).i64c(32).shrU64().xor64().wrap64()
+          .i32c(M1).mul().lg(lenLoc).xor().lt(h)
+          .lg(h).i32c(16).shrU().xor().ls(h);
       f.end();
     f.end();
 
@@ -253,10 +269,16 @@ export function buildWasmBinary() {
         f.lg(cand).i32c(MAX_UNIQUE).geS().if_().i32c(-1).ret().end();
         f.lg(addr).lg(tag).lg(cand).or().st32(0);
         f.gg(G_ID_META).lg(cand).i32c(3).shl().add().ls(mPtr);
-        f.lg(mPtr).lg(lsLoc).st32(0);
-        f.lg(mPtr).lg(lenLoc).st16(4);
-        if (isOldBool) f.lg(mPtr).lg(lineIdxLoc).st16(6);
-        else f.lg(mPtr).i32c(65535).st16(6);
+        f.lg(mPtr).lg(lsLoc).lg(lenLoc).i32c(22).shl().or().st32(0);
+        if (mode === 'old') {
+          f.lg(mPtr).lg(lineIdxLoc).st32(4); // stateA = lineIdx, cntB = 0
+        } else {
+          f.lg(lineIdxLoc).i32c(0).geS().if_();
+            f.lg(mPtr).lg(lineIdxLoc).st32(4);
+          f.else_();
+            f.lg(mPtr).i32c(131070).st32(4); // stateA = 65534 (cntA=0), cntB = 1
+          f.end();
+        }
         f.lg(cand).i32c(1).add().gs(G_NXT);
         f.br(`${prefix}Found`);
       f.end();
@@ -264,41 +286,37 @@ export function buildWasmBinary() {
       f.lg(sv).i32c(-65536).and().lg(tag).eq().if_();
         f.lg(sv).i32c(65535).and().ls(cand);
         f.gg(G_ID_META).lg(cand).i32c(3).shl().add().ls(mPtr);
-        f.lg(mPtr).ld16u(4).lg(lenLoc).eq().if_();
-          f.lg(mPtr).ld32(0).ls(mOff);
+        f.lg(mPtr).ld32(0).lt(mOffLen).i32c(22).shrU().lg(lenLoc).eq().if_();
+          f.lg(mOffLen).i32c(4194303).and().ls(mOff);
           f.i32c(0).ls(eq);
           f.lg(lenLoc).i32c(8).geS().if_();
-            f.lg(mOff).ld64u().lg(lsLoc).ld64u().eq64().if_();
-              f.lg(lenLoc).i32c(16).leS().if_();
-                f.lg(mOff).lg(lenLoc).add().i32c(8).sub().ld64u()
-                  .lg(lsLoc).lg(lenLoc).add().i32c(8).sub().ld64u().eq64().ls(eq);
-              f.else_();
-                f.lg(mOff).i32c(8).add().lg(lsLoc).i32c(8).add().lg(lenLoc).i32c(8).sub().call(F_EQ_BYTES).ls(eq);
+            f.lg(mOff).ld64u(0).lg(k64).eq64().if_();
+              f.lg(mOff).lg(lenLoc).add().i32c(8).sub().ld64u(0).lg(w1).eq64().if_();
+                f.lg(lenLoc).i32c(16).leS().if_();
+                  f.i32c(1).ls(eq);
+                f.else_();
+                  f.lg(mOff).i32c(8).add().lg(lsLoc).i32c(8).add().lg(lenLoc).i32c(16).sub().call(F_EQ_BYTES).ls(eq);
+                f.end();
               f.end();
             f.end();
           f.else_();
-            f.lg(lenLoc).i32c(4).geS().if_();
-              f.lg(mOff).ld32u().lg(lsLoc).ld32u().eq().if_();
-                f.lg(mOff).lg(lenLoc).add().i32c(4).sub().ld32u()
-                  .lg(lsLoc).lg(lenLoc).add().i32c(4).sub().ld32u().eq().ls(eq);
-              f.end();
-            f.else_();
+            f.lg(lenLoc).eqz().if_();
               f.i32c(1).ls(eq);
-              f.i32c(0).ls(bi);
-              f.loop(`${prefix}EqS`).block(`${prefix}EqSD`);
-                f.lg(bi).lg(lenLoc).geS().brIf(`${prefix}EqSD`);
-                f.lg(mOff).lg(bi).add().ld8u().lg(lsLoc).lg(bi).add().ld8u().ne().if_();
-                  f.i32c(0).ls(eq);
-                  f.br(`${prefix}EqSD`);
-                f.end();
-                f.lg(bi).i32c(1).add().ls(bi);
-                f.br(`${prefix}EqS`);
-              f.end().end();
+            f.else_();
+              f.lg(mOff).ld64u(0).lg(sh64).shl64().lg(k64).eq64().ls(eq);
             f.end();
           f.end();
 
           f.lg(eq).if_();
-            if (isOldBool) f.lg(mPtr).i32c(65535).st16(6);
+            if (mode === 'old') {
+              f.lg(mPtr).i32c(65535).st16(4); // single st16 store!
+            } else {
+              f.lg(lineIdxLoc).i32c(0).geS().if_();
+                f.lg(mPtr).i32c(65535).st16(4);
+              f.else_();
+                f.lg(mPtr).lg(mPtr).ld16u(6).i32c(1).add().st16(6);
+              f.end();
+            }
             f.br(`${prefix}Found`);
           f.end();
         f.end();
@@ -345,7 +363,7 @@ export function buildWasmBinary() {
     funcs.push(f);
   }
 
-  // 1: findByte(p, end, ch) -> i32 (64B unrolled SIMD scan + 16B tail; requires >= 16B pad after end)
+  // 1: findByte(p, end, ch) -> i32
   {
     const f = new FnBuilder([T_I32, T_I32, T_I32], [T_I32]);
     const p = 0, end = 1, ch = 2;
@@ -478,38 +496,38 @@ export function buildWasmBinary() {
     funcs.push(f);
   }
 
-  // 5: writeUint(val) -> void
+  // 5: writeUint(outP, val) -> newOutP
   {
-    const f = new FnBuilder([T_I32], []);
-    const val = 0;
-    const p = f.local(), digits = f.local(), v = f.local(), q = f.local(), nq = f.local();
-    f.gg(G_OUT_POS).ls(p);
-    f.lg(val).eqz().if_();
-      f.lg(p).i32c(48).st8(0);
-      f.lg(p).i32c(1).add().gs(G_OUT_POS);
-      f.ret();
+    const f = new FnBuilder([T_I32, T_I32], [T_I32]);
+    const outP = 0, val = 1;
+    const digits = f.local(), v = f.local(), q = f.local(), nq = f.local();
+    f.lg(val).i32c(10).ltU().if_();
+      f.lg(outP).lg(val).i32c(48).add().st8(0);
+      f.lg(outP).i32c(1).add().ret();
+    f.end();
+    f.lg(val).i32c(100).ltU().if_();
+      f.lg(val).i32c(10).divU().ls(nq);
+      f.lg(outP).lg(nq).i32c(48).add().st8(0);
+      f.lg(outP).lg(val).lg(nq).i32c(10).mul().sub().i32c(48).add().st8(1);
+      f.lg(outP).i32c(2).add().ret();
     f.end();
     f.lg(val).ls(v);
-    f.i32c(1).ls(digits);
-    f.lg(v).i32c(100000).geU().if_();
-      f.lg(v).i32c(10000000).geU().if_();
-        f.lg(v).i32c(100000000).geU().if_();
-          f.i32c(10).i32c(9).lg(v).i32c(1000000000).geU().select().ls(digits);
-        f.else_().i32c(8).ls(digits).end();
+    f.i32c(3).ls(digits);
+    f.lg(v).i32c(1000).geU().if_();
+      f.lg(v).i32c(100000).geU().if_();
+        f.lg(v).i32c(10000000).geU().if_();
+          f.lg(v).i32c(100000000).geU().if_();
+            f.i32c(10).i32c(9).lg(v).i32c(1000000000).geU().select().ls(digits);
+          f.else_().i32c(8).ls(digits).end();
+        f.else_();
+          f.i32c(7).i32c(6).lg(v).i32c(1000000).geU().select().ls(digits);
+        f.end();
       f.else_();
-        f.i32c(7).i32c(6).lg(v).i32c(1000000).geU().select().ls(digits);
-      f.end();
-    f.else_();
-      f.lg(v).i32c(100).geU().if_();
-        f.lg(v).i32c(1000).geU().if_();
-          f.i32c(5).i32c(4).lg(v).i32c(10000).geU().select().ls(digits);
-        f.else_().i32c(3).ls(digits).end();
-      f.else_();
-        f.lg(v).i32c(10).geU().if_().i32c(2).ls(digits).end();
+        f.i32c(5).i32c(4).lg(v).i32c(10000).geU().select().ls(digits);
       f.end();
     f.end();
-    f.lg(p).lg(digits).add().lt(q).gs(G_OUT_POS);
-    f.lg(q).i32c(1).sub().ls(q);
+    f.lg(outP).lg(digits).add().ls(outP);
+    f.lg(outP).i32c(1).sub().ls(q);
     f.loop('wu').block('wuD');
       f.lg(v).eqz().brIf('wuD');
       f.lg(v).i32c(10).divU().ls(nq);
@@ -518,71 +536,66 @@ export function buildWasmBinary() {
       f.lg(nq).ls(v);
       f.br('wu');
     f.end().end();
+    f.lg(outP);
     funcs.push(f);
   }
 
-  // 6: writeLineRaw(opByte, srcP, srcL, bare) -> 0 ok or -1 overflow
+  // 6: emitRun(opByte, recBase, startIdx, endIdx, bareLastIdx, outP, outEnd) -> newOutP or -1
+  // Single 5-instruction wild-copy v128 loop!
   {
-    const f = new FnBuilder([T_I32, T_I32, T_I32, T_I32], [T_I32]);
-    const opByte = 0, srcP = 1, srcL = 2, bare = 3;
-    const outP = f.local(), copyEnd = f.local(), copyLim = f.local();
+    const f = new FnBuilder([T_I32, T_I32, T_I32, T_I32, T_I32, T_I32, T_I32], [T_I32]);
+    const opByte = 0, recBase = 1, startIdx = 2, endIdx = 3, bareLastIdx = 4, outP = 5, outEnd = 6;
+    const recPtr = f.local(), recEnd = f.local(), srcP = f.local(), srcL = f.local();
+    const srcEnd = f.local(), outEndLine = f.local();
 
-    f.gg(G_OUT_POS).lt(outP).lg(srcL).add().i32c(8).add().gg(G_OUT_END).gtU().if_().i32c(-1).ret().end();
-    f.lg(outP).lg(opByte).st8(0);
-    f.lg(outP).i32c(1).add().ls(outP);
+    f.lg(startIdx).lg(endIdx).geS().if_().lg(outP).ret().end();
+    f.lg(recBase).lg(startIdx).i32c(3).shl().add().ls(recPtr);
+    f.lg(recBase).lg(endIdx).i32c(3).shl().add().ls(recEnd);
 
-    f.lg(srcP).lg(srcL).add().ls(copyEnd);
-    f.lg(srcP).lg(srcL).i32c(-16).and().add().ls(copyLim);
-    f.loop('wV').block('wVD');
-      f.lg(srcP).lg(copyLim).geU().brIf('wVD');
-      f.lg(outP).lg(srcP).vld().vst();
-      f.lg(srcP).i32c(16).add().ls(srcP);
-      f.lg(outP).i32c(16).add().ls(outP);
-      f.br('wV');
-    f.end().end();
-    f.lg(srcP).i32c(8).add().lg(copyEnd).leU().if_();
-      f.lg(outP).lg(srcP).ld64u().st64u();
-      f.lg(srcP).i32c(8).add().ls(srcP);
-      f.lg(outP).i32c(8).add().ls(outP);
-    f.end();
-    f.lg(srcP).i32c(4).add().lg(copyEnd).leU().if_();
-      f.lg(outP).lg(srcP).ld32u().st32u();
-      f.lg(srcP).i32c(4).add().ls(srcP);
-      f.lg(outP).i32c(4).add().ls(outP);
-    f.end();
-    f.loop('wB').block('wBD');
-      f.lg(srcP).lg(copyEnd).geU().brIf('wBD');
-      f.lg(outP).lg(srcP).ld8u().st8(0);
-      f.lg(srcP).i32c(1).add().ls(srcP);
+    f.loop('erL');
+      f.lg(recPtr).ld32(0).ls(srcP);
+      f.lg(recPtr).ld16u(4).ls(srcL);
+      f.lg(outP).lg(srcL).add().i32c(1).add().lt(outEndLine).i32c(24).add().lg(outEnd).gtU().if_().i32c(-1).ret().end();
+
+      f.lg(outP).lg(opByte).st8(0);
       f.lg(outP).i32c(1).add().ls(outP);
-      f.br('wB');
-    f.end().end();
+      f.lg(srcP).lg(srcL).add().ls(srcEnd);
 
-    f.lg(bare).if_();
+      f.loop('wcL');
+        f.lg(outP).lg(srcP).vld(0).vst(0);
+        f.lg(srcP).i32c(16).add().ls(srcP);
+        f.lg(outP).i32c(16).add().ls(outP);
+        f.lg(srcP).lg(srcEnd).ltU().brIf('wcL');
+      f.end();
+      f.lg(outEndLine).ls(outP);
+
+      f.lg(recPtr).i32c(8).add().lt(recPtr).lg(recEnd).ltU().brIf('erL');
+    f.end();
+
+    f.lg(endIdx).lg(bareLastIdx).eq().if_();
       f.lg(outP).i32c(0x5c | (0x6e << 8) | (0x25 << 16) | (0x5c << 24)).st32u(0);
       f.lg(outP).i32c(110).st8(4);
       f.lg(outP).i32c(5).add().ls(outP);
     f.end();
-    f.lg(outP).gs(G_OUT_POS);
-    f.i32c(0);
+    f.lg(outP);
     funcs.push(f);
   }
 
-  // 7: internNewLine(ls, len) -> id (or -1 if overflow), isOld=false
+  // 7: internDyn(ls, len, oldLineIdx) -> id (or -1)
   {
-    const f = new FnBuilder([T_I32, T_I32], [T_I32]);
-    const ls = 0, len = 1;
+    const f = new FnBuilder([T_I32, T_I32, T_I32], [T_I32]);
+    const ls = 0, len = 1, oldLineIdx = 2;
     const L = {
       le: f.local(), h: f.local(), q: f.local(), tag: f.local(), slot: f.local(),
-      addr: f.local(), sv: f.local(), cand: f.local(), mPtr: f.local(), mOff: f.local(),
-      eq: f.local(), bi: f.local(),
+      addr: f.local(), sv: f.local(), cand: f.local(), mPtr: f.local(), mOffLen: f.local(), mOff: f.local(),
+      eq: f.local(), k64: f.local(T_I64), w1: f.local(T_I64), sh64: f.local(T_I64), h64: f.local(T_I64),
     };
-    emitInternBody(f, ls, len, false, 0, L, 'in');
+    emitInternBody(f, ls, len, 'dyn', oldLineIdx, L, 'dn');
     f.lg(L.cand);
     funcs.push(f);
   }
 
-  // 8: solveOne(pos, avail, caseIdx, scratchBase, outBase, outEnd) -> outLen (>=0) or -2 (NEED_MORE) or -1 (HARD_FAIL)
+  // 8: solveOne(pos, avail, caseIdx, scratchBase, outBase, outEnd) -> outLen (>=0), -2 (NEED_MORE), -1 (HARD_FAIL)
   {
     const f = new FnBuilder([T_I32, T_I32, T_I32, T_I32, T_I32, T_I32], [T_I32]);
     const pos = 0, avail = 1, caseIdx = 2, scratchBase = 3, outBase = 4, outEnd = 5;
@@ -590,42 +603,29 @@ export function buildWasmBinary() {
     let sOff = 0;
     const alloc = (bytes) => { const o = sOff; sOff += bytes; return o; };
     alloc(64);
-    const O_HT = alloc(HT_SIZE * 4);
-    const O_A_OFF = alloc(MAX_LINES * 4);
-    const O_B_OFF = alloc(MAX_LINES * 4);
-    const O_A_LEN = alloc(MAX_LINES * 2);
-    const O_A_ID = alloc(MAX_LINES * 2);
-    const O_B_LEN = alloc(MAX_LINES * 2);
-    const O_B_ID = alloc(MAX_LINES * 2);
+    const O_HT_OR_STRIP = alloc(HT_OR_STRIP_BYTES);
+    const O_ID_META_OR_MYERS = alloc(ID_META_OR_MYERS_BYTES);
+    const O_A_REC = alloc(MAX_LINES * 8);
+    const O_B_REC = alloc(MAX_LINES * 8);
 
-    const O_OVL = alloc(MAX_LINES * 8);
-    const O_ID_META = O_OVL;
-    const O_AP = O_OVL;
-    const O_BP = O_OVL + MAX_LINES * 2;
-    const O_MAP_A = O_OVL + 2 * MAX_LINES * 2;
-    const O_MAP_B = O_OVL + 3 * MAX_LINES * 2;
+    const O_HT = O_HT_OR_STRIP;
+    const O_ID_META = O_ID_META_OR_MYERS;
+    const O_V = O_ID_META_OR_MYERS;
+    const O_TR_OFF = O_V + 2 * MAX_D * 4;
+    const O_TR_K0 = O_TR_OFF + MAX_D * 4;
+    const O_TR_DATA = O_TR_K0 + MAX_D * 4;
+    const O_SNAKES = O_TR_DATA + MAX_TRACE * 2;
+    const O_CH_O = O_SNAKES + MAX_SNAKES * 2;
+    const O_CH_P = O_CH_O + MAX_CH * 2;
+    const O_CH_DELS = O_CH_P + MAX_CH * 2;
+    const O_CH_INS = O_CH_DELS + MAX_CH * 2;
 
-    const O_UPREF_A = alloc(MAX_LINES * 2);
-    const O_UPREF_B = alloc(MAX_LINES * 2);
-    const O_CNT_A = alloc(MAX_LINES * 2);
-    const O_CNT_B = alloc(MAX_LINES * 2);
-    const O_V = alloc(2 * MAX_D * 4);
-    const O_TR_OFF = alloc(MAX_D * 4);
-    const O_TR_K0 = alloc(MAX_D * 4);
-    const O_TR_DATA = alloc(MAX_TRACE * 2);
-    const O_SNAKES = alloc(MAX_SNAKES * 2);
-    const O_CH_O = alloc(MAX_CH * 2);
-    const O_CH_P = alloc(MAX_CH * 2);
-    const O_CH_DELS = alloc(MAX_CH * 2);
-    const O_CH_INS = alloc(MAX_CH * 2);
-
-    const bAOff = f.local(), bBOff = f.local();
-    const bALen = f.local(), bAId = f.local(), bBLen = f.local(), bBId = f.local();
+    const bARec = f.local(), bBRec = f.local(), bStripBase = f.local();
     const bAp = f.local(), bBp = f.local(), bMapA = f.local(), bMapB = f.local();
-    const bUPrefA = f.local(), bUPrefB = f.local(), bCntA = f.local(), bCntB = f.local();
+    const bUPrefA = f.local(), bUPrefB = f.local();
     const bV = f.local(), bTrOff = f.local(), bTrK0 = f.local(), bTrData = f.local();
     const bSnakes = f.local(), bChO = f.local(), bChP = f.local(), bChDels = f.local(), bChIns = f.local();
-    const tmpSpan = f.local();
+    const tmpSpan = f.local(), outP = f.local();
 
     const pat92 = f.local(T_V128);
     const mMask = f.local(), chunkPtr = f.local();
@@ -635,21 +635,21 @@ export function buildWasmBinary() {
     const keyCnt = f.local(), gotOld = f.local(), gotNew = f.local();
 
     const n = f.local(), m = f.local(), oldEndedNL = f.local(), newEndedNL = f.local();
-    const ls = f.local(), p = f.local(), bs = f.local(), c2 = f.local(), le = f.local();
+    const ls = f.local(), p = f.local(), bs = f.local(), c2 = f.local(), w32 = f.local(), le = f.local();
     const lnLen = f.local(), id = f.local(), hint = f.local(), syncLim = f.local(), hl = f.local(), ao = f.local();
     const oldSyncEnd = f.local(), rem = f.local(), mk = f.local(), mEnd = f.local(), matchEndA = f.local();
-    const hitNL = f.local(), fo = f.local(), bsCnt = f.local(), kIdx = f.local();
-    const sp1 = f.local(), sp2 = f.local(), sEnd = f.local(), sLim = f.local();
+    const hitNL = f.local(), fo = f.local(), bsCnt = f.local(), kIdx = f.local(), hi = f.local();
+    const sp1 = f.local(), sp2 = f.local(), recPtrA = f.local(), recPtrB = f.local(), blastLim = f.local();
 
-    // Locals for inlined scanOld interning
     const internLocals = {
       le: f.local(), h: f.local(), q: f.local(), tag: f.local(), slot: f.local(),
-      addr: f.local(), sv: f.local(), cand: f.local(), mPtr: f.local(), mOff: f.local(),
-      eq: f.local(), bi: f.local(),
+      addr: f.local(), sv: f.local(), cand: f.local(), mPtr: f.local(), mOffLen: f.local(), mOff: f.local(),
+      eq: f.local(), k64: f.local(T_I64), w1: f.local(T_I64), sh64: f.local(T_I64), h64: f.local(T_I64),
     };
 
     const pre = f.local(), suf = f.local(), na = f.local(), nb = f.local();
     const nap = f.local(), nbp = f.local(), uCntA = f.local(), uCntB = f.local();
+    const dstP = f.local(), dstMap = f.local(), uPtr = f.local(), cntV = f.local(), bareOld = f.local(), bareNew = f.local();
     const nCh = f.local(), deleted = f.local(), inserted = f.local();
     const vOffPtr = f.local(), delta = f.local(), d = f.local(), foundD = f.local();
     const activeLo = f.local(), activeHi = f.local(), kMin = f.local(), kMax = f.local();
@@ -667,12 +667,14 @@ export function buildWasmBinary() {
     const nHunks = f.local(), hs = f.local(), he = f.local(), oldStart = f.local(), newStart = f.local();
     const after = f.local(), oldEnd = f.local(), at = f.local();
     const co = f.local(), cp = f.local(), dels = f.local(), ins = f.local();
-    const outP = f.local();
 
     const get32 = (baseLoc, idxPush) => { f.lg(baseLoc); idxPush(); return f.i32c(2).shl().add().ld32(0); };
     const set32 = (baseLoc, idxPush, valPush) => { f.lg(baseLoc); idxPush(); f.i32c(2).shl().add(); valPush(); f.st32(0); };
     const get16 = (baseLoc, idxPush) => { f.lg(baseLoc); idxPush(); return f.i32c(1).shl().add().ld16u(0); };
     const set16 = (baseLoc, idxPush, valPush) => { f.lg(baseLoc); idxPush(); f.i32c(1).shl().add(); valPush(); f.st16(0); };
+
+    const getAId = (idxPush) => { f.lg(bARec); idxPush(); return f.i32c(3).shl().add().ld16u(6); };
+    const getBId = (idxPush) => { f.lg(bBRec); idxPush(); return f.i32c(3).shl().add().ld16u(6); };
 
     const inlineFindBs = (startLoc, endLoc, prefix) => {
       f.lg(startLoc).ls(sp1);
@@ -689,17 +691,14 @@ export function buildWasmBinary() {
       f.end().end();
     };
 
-    const ensureOut = (extraPush) => {
-      f.gg(G_OUT_POS);
-      extraPush();
-      f.add().lg(outEnd).gtU().if_().i32c(-1).ret().end();
+    const ensureOut = (extra) => {
+      f.lg(outP).i32c(extra).add().lg(outEnd).gtU().if_().i32c(-1).ret().end();
     };
-    const writeByte = (b) => {
-      f.gg(G_OUT_POS).lt(outP).i32c(b).st8(0);
-      f.lg(outP).i32c(1).add().gs(G_OUT_POS);
+    const writeByteOut = (b) => {
+      f.lg(outP).i32c(b).st8(0);
+      f.lg(outP).i32c(1).add().ls(outP);
     };
-    const writeStr = (str) => {
-      f.gg(G_OUT_POS).ls(outP);
+    const writeStrOut = (str) => {
       let off = 0;
       while (off + 4 <= str.length) {
         const w = (
@@ -715,45 +714,44 @@ export function buildWasmBinary() {
         f.lg(outP).i32c(str.charCodeAt(off)).st8(off);
         off++;
       }
-      f.lg(outP).i32c(str.length).add().gs(G_OUT_POS);
+      f.lg(outP).i32c(str.length).add().ls(outP);
     };
-    const writeHeader = (pushN, pushM, pushH, pushD, pushI) => {
-      ensureOut(() => f.i32c(112));
-      writeByte(34);
-      writeStr('makefun-diff/1 old='); pushN(); f.call(F_WRITE_UINT);
-      writeStr(' new='); pushM(); f.call(F_WRITE_UINT);
-      writeStr(' hunks='); pushH(); f.call(F_WRITE_UINT);
-      writeStr(' deleted='); pushD(); f.call(F_WRITE_UINT);
-      writeStr(' inserted='); pushI(); f.call(F_WRITE_UINT);
-      writeStr('\\n');
+    const writeUintOut = (valPush) => {
+      f.lg(outP); valPush(); f.call(F_WRITE_UINT).ls(outP);
     };
-    const emitLineCall = (opByte, pushPtr, pushLen, pushBare) => {
-      f.i32c(opByte);
-      pushPtr();
-      pushLen();
-      pushBare();
-      f.call(F_WRITE_LINE).if_().i32c(-1).ret().end();
+    const writeHeaderOut = (pushN, pushM, pushH, pushD, pushI) => {
+      ensureOut(112);
+      writeByteOut(34);
+      writeStrOut('makefun-diff/1 old='); writeUintOut(pushN);
+      writeStrOut(' new='); writeUintOut(pushM);
+      writeStrOut(' hunks='); writeUintOut(pushH);
+      writeStrOut(' deleted='); writeUintOut(pushD);
+      writeStrOut(' inserted='); writeUintOut(pushI);
+      writeStrOut('\\n');
+    };
+    const emitRunCall = (opByte, recBaseLoc, startPush, endPush, bareLoc) => {
+      f.i32c(opByte).lg(recBaseLoc);
+      startPush();
+      endPush();
+      f.lg(bareLoc).lg(outP).lg(outEnd).call(F_EMIT_RUN).lt(outP).i32c(0).ltS().if_().i32c(-1).ret().end();
     };
 
     // Init bases
     f.i32c(92).i8splat().ls(pat92);
     f.lg(scratchBase).i32c(O_HT).add().gs(G_HT);
     f.lg(scratchBase).i32c(O_ID_META).add().gs(G_ID_META);
-    f.lg(outBase).gs(G_OUT_POS);
-    f.lg(outEnd).gs(G_OUT_END);
+    f.lg(outBase).ls(outP);
     f.lg(scratchBase).i32c(8).add().ls(tmpSpan);
 
     const setBase = (off, dst) => { f.lg(scratchBase).i32c(off).add().ls(dst); };
-    setBase(O_A_OFF, bAOff); setBase(O_B_OFF, bBOff);
-    setBase(O_A_LEN, bALen); setBase(O_A_ID, bAId); setBase(O_B_LEN, bBLen); setBase(O_B_ID, bBId);
-    setBase(O_AP, bAp); setBase(O_BP, bBp); setBase(O_MAP_A, bMapA); setBase(O_MAP_B, bMapB);
-    setBase(O_UPREF_A, bUPrefA); setBase(O_UPREF_B, bUPrefB); setBase(O_CNT_A, bCntA); setBase(O_CNT_B, bCntB);
+    setBase(O_HT_OR_STRIP, bStripBase);
+    setBase(O_A_REC, bARec); setBase(O_B_REC, bBRec);
     setBase(O_V, bV); setBase(O_TR_OFF, bTrOff); setBase(O_TR_K0, bTrK0); setBase(O_TR_DATA, bTrData);
     setBase(O_SNAKES, bSnakes);
     setBase(O_CH_O, bChO); setBase(O_CH_P, bChP); setBase(O_CH_DELS, bChDels); setBase(O_CH_INS, bChIns);
     f.lg(bV).i32c(MAX_D * 4).add().ls(vOffPtr);
 
-    // Parse case object '{ ... }' returning -2 if truncated before '}'
+    // 0. Parse case object '{ ... }'
     f.lg(pos).lg(avail).geU().if_().i32c(-2).ret().end();
     f.lg(pos).ld8u().i32c(123).ne().if_().i32c(-1).ret().end();
     f.lg(pos).i32c(1).add().lg(avail).call(F_SKIP_WS).ls(pos);
@@ -844,11 +842,10 @@ export function buildWasmBinary() {
     f.lg(gotInp).eqz().if_().i32c(-1).ret().end();
     f.lg(scratchBase).lg(pos).i32c(1).add().st32(RES_NEXT_POS);
 
-    // Emit '[' or ','
-    ensureOut(() => f.i32c(4));
+    ensureOut(4);
     f.i32c(91).i32c(44).lg(caseIdx).eqz().select().ls(c2);
-    f.gg(G_OUT_POS).lt(outP).lg(c2).st8(0);
-    f.lg(outP).i32c(1).add().gs(G_OUT_POS);
+    f.lg(outP).lg(c2).st8(0);
+    f.lg(outP).i32c(1).add().ls(outP);
 
     f.block('caseDone');
 
@@ -897,9 +894,9 @@ export function buildWasmBinary() {
             f.lg(bsCnt).i32c(1).and().if_().lg(n).i32c(1).add().ls(n).end();
           f.end();
         f.end();
-        writeHeader(() => f.lg(n), () => f.lg(n), () => f.i32c(0), () => f.i32c(0), () => f.i32c(0));
-        ensureOut(() => f.i32c(2));
-        writeByte(34);
+        writeHeaderOut(() => f.lg(n), () => f.lg(n), () => f.i32c(0), () => f.i32c(0), () => f.i32c(0));
+        ensureOut(2);
+        writeByteOut(34);
         f.br('caseDone');
       f.end();
     f.end();
@@ -908,55 +905,55 @@ export function buildWasmBinary() {
     f.gg(G_HT).i32c(0).i32c(HT_SIZE * 4).memFill();
     f.i32c(1).gs(G_NXT);
 
-    // 2. scanOld with SIMD mask-drain + INLINED intern (hash + 4B HT + short compare)
+    // 2. scanOld: dual-16B (32B) mask-drain skipping empty chunks + single-st16 hit path
     f.i32c(0).ls(n);
+    f.lg(bARec).ls(recPtrA);
     f.lg(oldS).lt(ls).lt(p).ls(chunkPtr);
     f.i32c(1).ls(oldEndedNL);
 
     f.loop('oldChunks').block('oldChunksDone');
       f.lg(chunkPtr).lg(oldE).geU().brIf('oldChunksDone');
-      f.lg(chunkPtr).vld().lg(pat92).i8eq().i8bitmask().ls(mMask);
-      f.loop('oldDrain').block('oldDrainDone');
-        f.lg(mMask).eqz().brIf('oldDrainDone');
-        f.lg(chunkPtr).lg(mMask).ctz().add().ls(bs);
-        f.lg(mMask).lg(mMask).i32c(1).sub().and().ls(mMask);
-        f.lg(bs).lg(p).ltU().if_().br('oldDrain').end();
-        f.lg(bs).lg(oldE).geU().if_().br('oldChunksDone').end();
-        f.lg(bs).i32c(1).add().lg(oldE).geU().if_().i32c(-1).ret().end();
-        f.lg(bs).ld8u(1).ls(c2);
-        f.lg(c2).i32c(117).eq().lg(c2).i32c(47).eq().or().if_().i32c(-1).ret().end();
-        f.i32c(0).ls(hitNL);
-        f.lg(c2).i32c(110).eq().if_();
-          f.lg(bs).i32c(2).add().ls(le);
-          f.i32c(1).ls(hitNL);
-        f.else_();
-          f.lg(c2).i32c(114).eq().if_();
-            f.lg(bs).i32c(3).add().lg(oldE).ltU().if_();
-              f.lg(bs).ld8u(2).i32c(92).eq().lg(bs).ld8u(3).i32c(110).eq().and().if_();
-                f.lg(bs).i32c(4).add().ls(le);
-                f.i32c(1).ls(hitNL);
+      f.lg(chunkPtr).vld(0).lg(pat92).i8eq().i8bitmask()
+        .lg(chunkPtr).vld(16).lg(pat92).i8eq().i8bitmask().i32c(16).shl().or().lt(mMask).if_();
+        f.loop('oldDrain').block('oldDrainDone');
+          f.lg(mMask).eqz().brIf('oldDrainDone');
+          f.lg(chunkPtr).lg(mMask).ctz().add().ls(bs);
+          f.lg(mMask).lg(mMask).i32c(1).sub().and().ls(mMask);
+          f.lg(bs).lg(p).ltU().if_().br('oldDrain').end();
+          f.lg(bs).lg(oldE).geU().if_().br('oldChunksDone').end();
+          f.lg(bs).i32c(1).add().lg(oldE).geU().if_().i32c(-1).ret().end();
+
+          f.lg(bs).ld32u(0).ls(w32);
+          f.lg(w32).i32c(65535).and().i32c(0x6e5c).eq().if_();
+            f.lg(bs).i32c(2).add().ls(le);
+          f.else_();
+            f.lg(w32).i32c(0x6e5c725c).eq().lg(bs).i32c(4).add().lg(oldE).leU().and().if_();
+              f.lg(bs).i32c(4).add().ls(le);
+              f.lg(bs).i32c(2).add().lg(chunkPtr).i32c(32).add().ltU().if_();
+                f.lg(mMask).lg(mMask).i32c(1).sub().and().ls(mMask);
               f.end();
+            f.else_();
+              f.lg(w32).i32c(8).shrU().i32c(255).and().ls(c2);
+              f.lg(c2).i32c(117).eq().lg(c2).i32c(47).eq().or().if_().i32c(-1).ret().end();
+              f.lg(bs).i32c(2).add().ls(p);
+              f.lg(p).lg(chunkPtr).i32c(32).add().geU().brIf('oldDrainDone');
+              f.br('oldDrain');
             f.end();
           f.end();
-        f.end();
-        f.lg(hitNL).eqz().if_();
-          f.lg(bs).i32c(2).add().ls(p);
-          f.lg(p).lg(chunkPtr).i32c(16).add().geU().brIf('oldDrainDone');
-          f.br('oldDrain');
-        f.end();
 
-        f.lg(le).lg(ls).sub().ls(lnLen);
-        f.lg(lnLen).i32c(65535).geU().lg(n).i32c(49148).geS().or().if_().i32c(-1).ret().end();
-        emitInternBody(f, ls, lnLen, true, n, internLocals, 'oi');
-        set32(bAOff, () => f.lg(n), () => f.lg(ls));
-        set16(bALen, () => f.lg(n), () => f.lg(lnLen));
-        set16(bAId, () => f.lg(n), () => f.lg(internLocals.cand));
-        f.lg(n).i32c(1).add().ls(n);
-        f.lg(le).lt(ls).ls(p);
-        f.lg(p).lg(chunkPtr).i32c(16).add().geU().brIf('oldDrainDone');
-        f.br('oldDrain');
-      f.end().end();
-      f.lg(chunkPtr).i32c(16).add().ls(chunkPtr);
+          f.lg(le).lg(ls).sub().ls(lnLen);
+          f.lg(lnLen).i32c(1024).geU().lg(n).i32c(49148).geS().or().if_().i32c(-1).ret().end();
+          emitInternBody(f, ls, lnLen, 'old', n, internLocals, 'oi');
+          f.lg(recPtrA).lg(ls).st32(0);
+          f.lg(recPtrA).lg(lnLen).lg(internLocals.cand).i32c(16).shl().or().st32(4);
+          f.lg(recPtrA).i32c(8).add().ls(recPtrA);
+          f.lg(n).i32c(1).add().ls(n);
+          f.lg(le).lt(ls).ls(p);
+          f.lg(p).lg(chunkPtr).i32c(32).add().geU().brIf('oldDrainDone');
+          f.br('oldDrain');
+        f.end().end();
+      f.end();
+      f.lg(chunkPtr).i32c(32).add().ls(chunkPtr);
       f.lg(p).lg(chunkPtr).gtU().if_().lg(p).ls(chunkPtr).end();
       f.br('oldChunks');
     f.end().end();
@@ -964,24 +961,24 @@ export function buildWasmBinary() {
     f.lg(ls).lg(oldE).ltU().if_();
       f.i32c(0).ls(oldEndedNL);
       f.lg(oldE).lg(ls).sub().ls(lnLen);
-      f.lg(lnLen).i32c(65535).geU().lg(n).i32c(49148).geS().or().if_().i32c(-1).ret().end();
-      emitInternBody(f, ls, lnLen, true, n, internLocals, 'ot');
-      set32(bAOff, () => f.lg(n), () => f.lg(ls));
-      set16(bALen, () => f.lg(n), () => f.lg(lnLen));
-      set16(bAId, () => f.lg(n), () => f.lg(internLocals.cand));
+      f.lg(lnLen).i32c(1024).geU().lg(n).i32c(49148).geS().or().if_().i32c(-1).ret().end();
+      f.lg(ls).lg(lnLen).lg(n).call(F_INTERN).ls(id);
+      f.lg(id).i32c(0).ltS().if_().i32c(-1).ret().end();
+      f.lg(recPtrA).lg(ls).st32(0);
+      f.lg(recPtrA).lg(lnLen).lg(id).i32c(16).shl().or().st32(4);
       f.lg(n).i32c(1).add().ls(n);
     f.end();
 
-    // 3. scanNewSynced with 64B SIMD Block-Sync + CRLF shortcut
+    // 3. scanNewSynced: lookahead (+0/+1/+2/+3) + 64B/16B ctz-tail Block-Sync + hoisted blast + idMeta.cntB++
     f.i32c(0).lt(m).ls(hint);
+    f.lg(bBRec).ls(recPtrB);
     f.lg(newS).ls(ls);
     f.i32c(1).ls(newEndedNL);
     f.lg(n).lg(n).i32c(1).sub().i32c(0).lg(n).i32c(0).gtS().select()
       .lg(oldEndedNL).select().ls(syncLim);
     f.lg(syncLim).i32c(0).gtS().if_();
-      get32(bAOff, () => f.lg(syncLim).i32c(1).sub());
-      get16(bALen, () => f.lg(syncLim).i32c(1).sub());
-      f.add().ls(oldSyncEnd);
+      f.lg(bARec).lg(syncLim).i32c(1).sub().i32c(3).shl().add().ls(recPtrA);
+      f.lg(recPtrA).ld32(0).lg(recPtrA).ld16u(4).add().ls(oldSyncEnd);
     f.else_();
       f.lg(oldS).ls(oldSyncEnd);
     f.end();
@@ -990,8 +987,35 @@ export function buildWasmBinary() {
       f.lg(ls).lg(newE).geU().brIf('newOuterDone');
 
       f.lg(hint).lg(syncLim).ltS().if_();
-        get32(bAOff, () => f.lg(hint)); f.ls(ao);
-        f.lg(ao).ld8u().lg(ls).ld8u().eq().if_();
+        f.lg(bARec).lg(hint).i32c(3).shl().add().ls(recPtrA);
+        f.lg(recPtrA).ld32(0).ls(ao);
+        f.lg(ao).ld16uu(0).lg(ls).ld16uu(0).ne().if_();
+          f.lg(hint).i32c(1).add().lg(syncLim).ltS().if_();
+            f.lg(recPtrA).ld32(8).ld16uu(0).lg(ls).ld16uu(0).eq().if_();
+              f.lg(hint).i32c(1).add().ls(hint);
+              f.lg(recPtrA).i32c(8).add().ls(recPtrA);
+              f.lg(recPtrA).ld32(0).ls(ao);
+            f.else_();
+              f.lg(hint).i32c(2).add().lg(syncLim).ltS().if_();
+                f.lg(recPtrA).ld32(16).ld16uu(0).lg(ls).ld16uu(0).eq().if_();
+                  f.lg(hint).i32c(2).add().ls(hint);
+                  f.lg(recPtrA).i32c(16).add().ls(recPtrA);
+                  f.lg(recPtrA).ld32(0).ls(ao);
+                f.else_();
+                  f.lg(hint).i32c(3).add().lg(syncLim).ltS().if_();
+                    f.lg(recPtrA).ld32(24).ld16uu(0).lg(ls).ld16uu(0).eq().if_();
+                      f.lg(hint).i32c(3).add().ls(hint);
+                      f.lg(recPtrA).i32c(24).add().ls(recPtrA);
+                      f.lg(recPtrA).ld32(0).ls(ao);
+                    f.end();
+                  f.end();
+                f.end();
+              f.end();
+            f.end();
+          f.end();
+        f.end();
+
+        f.lg(ao).ld8u(0).lg(ls).ld8u(0).eq().if_();
           f.lg(oldSyncEnd).lg(ao).sub().ls(rem);
           f.lg(newE).lg(ls).sub().ls(mEnd);
           f.lg(mEnd).lg(rem).ltS().if_().lg(mEnd).ls(rem).end();
@@ -1009,34 +1033,41 @@ export function buildWasmBinary() {
             f.lg(mk).i32c(64).add().ls(mk);
             f.br('blk64');
           f.end().end();
+
           f.loop('blk16').block('blk16D');
-            f.lg(mk).i32c(16).add().lg(rem).gtS().brIf('blk16D');
-            f.lg(ao).lg(mk).add().vld(0).lg(ls).lg(mk).add().vld(0).i8eq().i8alltrue().eqz().brIf('blk16D');
+            f.lg(mk).lg(rem).geS().brIf('blk16D');
+            f.lg(ao).lg(mk).add().vld(0).lg(ls).lg(mk).add().vld(0).i8eq().i8bitmask().i32c(65535).xor().lt(mMask).if_();
+              f.lg(mk).lg(mMask).ctz().add().ls(mk);
+              f.lg(mk).lg(rem).gtS().if_().lg(rem).ls(mk).end();
+              f.br('blk16D');
+            f.end();
             f.lg(mk).i32c(16).add().ls(mk);
+            f.lg(mk).lg(rem).gtS().if_().lg(rem).ls(mk).end();
             f.br('blk16');
-          f.end().end();
-          f.loop('blk1').block('blk1D');
-            f.lg(mk).lg(rem).geS().brIf('blk1D');
-            f.lg(ao).lg(mk).add().ld8u().lg(ls).lg(mk).add().ld8u().ne().brIf('blk1D');
-            f.lg(mk).i32c(1).add().ls(mk);
-            f.br('blk1');
           f.end().end();
 
           f.lg(ao).lg(mk).add().ls(matchEndA);
+          f.lg(hint).i32c(49148).lg(m).sub().add().ls(blastLim);
+          f.lg(syncLim).lg(blastLim).ltS().if_().lg(syncLim).ls(blastLim).end();
+          f.lg(m).ls(fo);
           f.loop('blast').block('blastD');
-            f.lg(hint).lg(syncLim).geS().brIf('blastD');
-            get16(bALen, () => f.lg(hint)); f.ls(hl);
-            get32(bAOff, () => f.lg(hint)); f.lg(hl).add().lg(matchEndA).gtU().brIf('blastD');
-            f.lg(m).i32c(49148).geS().if_().i32c(-1).ret().end();
-            set32(bBOff, () => f.lg(m), () => f.lg(ls));
-            set16(bBLen, () => f.lg(m), () => f.lg(hl));
-            set16(bBId, () => f.lg(m), () => get16(bAId, () => f.lg(hint)));
+            f.lg(hint).lg(blastLim).geS().brIf('blastD');
+            f.lg(recPtrA).ld32(4).ls(hi);
+            f.lg(hi).i32c(65535).and().ls(hl);
+            f.lg(recPtrA).ld32(0).lg(hl).add().lg(matchEndA).gtU().brIf('blastD');
+            f.lg(recPtrB).lg(ls).st32(0);
+            f.lg(recPtrB).lg(hi).st32(4);
+            f.gg(G_ID_META).lg(hi).i32c(16).shrU().i32c(3).shl().add().ls(mEnd);
+            f.lg(mEnd).lg(mEnd).ld16u(6).i32c(1).add().st16(6);
+            f.lg(recPtrA).i32c(8).add().ls(recPtrA);
+            f.lg(recPtrB).i32c(8).add().ls(recPtrB);
             f.lg(m).i32c(1).add().ls(m);
             f.lg(ls).lg(hl).add().ls(ls);
             f.lg(hint).i32c(1).add().ls(hint);
-            f.i32c(1).ls(newEndedNL);
             f.br('blast');
           f.end().end();
+          f.lg(m).i32c(49148).geS().lg(ls).lg(newE).ltU().and().if_().i32c(-1).ret().end();
+          f.lg(m).lg(fo).gtS().if_().i32c(1).ls(newEndedNL).end();
         f.end();
       f.end();
 
@@ -1050,47 +1081,47 @@ export function buildWasmBinary() {
         inlineFindBs(p, newE, 'ns');
         f.lg(bs).i32c(0).ltS().brIf('newLineDone');
         f.lg(bs).i32c(1).add().lg(newE).geU().if_().i32c(-1).ret().end();
-        f.lg(bs).ld8u(1).ls(c2);
-        f.lg(c2).i32c(117).eq().lg(c2).i32c(47).eq().or().if_().i32c(-1).ret().end();
-        f.lg(c2).i32c(110).eq().if_();
+        f.lg(bs).ld32u(0).ls(w32);
+        f.lg(w32).i32c(65535).and().i32c(0x6e5c).eq().if_();
           f.lg(bs).i32c(2).add().ls(le);
           f.i32c(1).ls(hitNL);
           f.br('newLineDone');
         f.end();
-        f.lg(c2).i32c(114).eq().if_();
-          f.lg(bs).i32c(3).add().lg(newE).ltU().if_();
-            f.lg(bs).ld8u(2).i32c(92).eq().lg(bs).ld8u(3).i32c(110).eq().and().if_();
-              f.lg(bs).i32c(4).add().ls(le);
-              f.i32c(1).ls(hitNL);
-              f.br('newLineDone');
-            f.end();
-          f.end();
+        f.lg(w32).i32c(0x6e5c725c).eq().lg(bs).i32c(4).add().lg(newE).leU().and().if_();
+          f.lg(bs).i32c(4).add().ls(le);
+          f.i32c(1).ls(hitNL);
+          f.br('newLineDone');
         f.end();
+        f.lg(w32).i32c(8).shrU().i32c(255).and().ls(c2);
+        f.lg(c2).i32c(117).eq().lg(c2).i32c(47).eq().or().if_().i32c(-1).ret().end();
         f.lg(bs).i32c(2).add().ls(p);
         f.br('newLine');
       f.end().end();
 
       f.lg(hitNL).ls(newEndedNL);
       f.lg(le).lg(ls).sub().ls(lnLen);
-      f.lg(lnLen).i32c(65535).geU().lg(m).i32c(49148).geS().or().if_().i32c(-1).ret().end();
-      f.lg(ls).lg(lnLen).call(F_INTERN).ls(id);
+      f.lg(lnLen).i32c(1024).geU().lg(m).i32c(49148).geS().or().if_().i32c(-1).ret().end();
+      f.lg(ls).lg(lnLen).i32c(-1).call(F_INTERN).ls(id);
       f.lg(id).i32c(0).ltS().if_().i32c(-1).ret().end();
-      set32(bBOff, () => f.lg(m), () => f.lg(ls));
-      set16(bBLen, () => f.lg(m), () => f.lg(lnLen));
-      set16(bBId, () => f.lg(m), () => f.lg(id));
+      f.lg(recPtrB).lg(ls).st32(0);
+      f.lg(recPtrB).lg(lnLen).lg(id).i32c(16).shl().or().st32(4);
+      f.lg(recPtrB).i32c(8).add().ls(recPtrB);
       f.lg(m).i32c(1).add().ls(m);
       f.lg(le).ls(ls);
-      f.gg(G_ID_META).lg(id).i32c(3).shl().add().ld16u(6).ls(fo);
-      f.lg(fo).i32c(65535).ne().if_().lg(fo).i32c(1).add().ls(hint).end();
+      f.gg(G_ID_META).lg(id).i32c(3).shl().add().ld16u(4).ls(fo);
+      f.lg(fo).i32c(65534).ltU().if_().lg(fo).i32c(1).add().ls(hint).end();
       f.br('newOuter');
     f.end().end();
 
-    // 4. Common prefix & suffix on aId / bId
+    f.i32c(-1).lg(n).lg(oldEndedNL).select().ls(bareOld);
+    f.i32c(-1).lg(m).lg(newEndedNL).select().ls(bareNew);
+
+    // 4. Common prefix & suffix
     f.i32c(0).ls(pre);
     f.loop('preL').block('preD');
       f.lg(pre).lg(n).geS().lg(pre).lg(m).geS().or().brIf('preD');
-      get16(bAId, () => f.lg(pre));
-      get16(bBId, () => f.lg(pre));
+      getAId(() => f.lg(pre));
+      getBId(() => f.lg(pre));
       f.ne().brIf('preD');
       f.lg(pre).i32c(1).add().ls(pre);
       f.br('preL');
@@ -1101,8 +1132,8 @@ export function buildWasmBinary() {
     f.lg(m).lg(pre).sub().ls(nb);
     f.loop('sufL').block('sufD');
       f.lg(suf).lg(na).geS().lg(suf).lg(nb).geS().or().brIf('sufD');
-      get16(bAId, () => f.lg(n).i32c(1).sub().lg(suf).sub());
-      get16(bBId, () => f.lg(m).i32c(1).sub().lg(suf).sub());
+      getAId(() => f.lg(n).i32c(1).sub().lg(suf).sub());
+      getBId(() => f.lg(m).i32c(1).sub().lg(suf).sub());
       f.ne().brIf('sufD');
       f.lg(suf).i32c(1).add().ls(suf);
       f.br('sufL');
@@ -1135,64 +1166,61 @@ export function buildWasmBinary() {
       f.br('afterChanges');
     f.end();
 
-    // 5. Count & strip (u16)
-    f.lg(bCntA).i32c(0).gg(G_NXT).i32c(1).shl().memFill();
-    f.lg(bCntB).i32c(0).gg(G_NXT).i32c(1).shl().memFill();
+    // Dynamic Phase B layout reusing L2-warm O_HT_OR_STRIP!
+    f.lg(bStripBase).ls(bAp);
+    f.lg(bAp).lg(na).i32c(10).add().i32c(-2).and().i32c(1).shl().add().ls(bBp);
+    f.lg(bBp).lg(nb).i32c(10).add().i32c(-2).and().i32c(1).shl().add().ls(bMapA);
+    f.lg(bMapA).lg(na).i32c(2).add().i32c(-2).and().i32c(1).shl().add().ls(bMapB);
+    f.lg(bMapB).lg(nb).i32c(2).add().i32c(-2).and().i32c(1).shl().add().ls(bUPrefA);
+    f.lg(bUPrefA).lg(na).i32c(3).add().i32c(-2).and().i32c(1).shl().add().ls(bUPrefB);
 
-    f.i32c(0).ls(ti);
-    f.loop('cntAL').block('cntAD');
-      f.lg(ti).lg(na).geS().brIf('cntAD');
-      get16(bAId, () => f.lg(pre).lg(ti).add()); f.ls(id);
-      set16(bCntA, () => f.lg(id), () => get16(bCntA, () => f.lg(id)).i32c(1).add());
-      f.lg(ti).i32c(1).add().ls(ti);
-      f.br('cntAL');
-    f.end().end();
-
-    f.i32c(0).ls(ti);
-    f.loop('cntBL').block('cntBD');
-      f.lg(ti).lg(nb).geS().brIf('cntBD');
-      get16(bBId, () => f.lg(pre).lg(ti).add()); f.ls(id);
-      set16(bCntB, () => f.lg(id), () => get16(bCntB, () => f.lg(id)).i32c(1).add());
-      f.lg(ti).i32c(1).add().ls(ti);
-      f.br('cntBL');
-    f.end().end();
-
-    f.i32c(0).lt(nap).ls(uCntA);
-    set16(bUPrefA, () => f.i32c(0), () => f.i32c(0));
-    f.i32c(0).ls(ti);
+    // 5. Branchless single-op strip over packed idMeta (zero decPreL/decSufL!)
+    f.i32c(0).lt(nap).lt(uCntA).ls(ti);
+    f.lg(bUPrefA).i32c(0).st16(0);
+    f.lg(bAp).ls(dstP);
+    f.lg(bMapA).ls(dstMap);
+    f.lg(bUPrefA).i32c(2).add().ls(uPtr);
+    f.lg(bARec).lg(pre).i32c(3).shl().add().ls(recPtrA);
     f.loop('strAL').block('strAD');
       f.lg(ti).lg(na).geS().brIf('strAD');
-      get16(bAId, () => f.lg(pre).lg(ti).add()); f.ls(id);
-      get16(bCntB, () => f.lg(id)).i32c(0).gtS().if_();
-        set16(bMapA, () => f.lg(nap), () => f.lg(ti));
-        set16(bAp, () => f.lg(nap), () => f.lg(id));
-        get16(bCntA, () => f.lg(id)).i32c(1).eq();
-        get16(bCntB, () => f.lg(id)).i32c(1).eq().and().if_();
-          f.lg(uCntA).i32c(1).add().ls(uCntA);
-        f.end();
+      f.lg(recPtrA).ld16u(6).ls(id);
+      f.gg(G_ID_META).lg(id).i32c(3).shl().add().ld32(4).ls(cntV);
+      f.lg(cntV).i32c(65536).geU().if_();
+        f.lg(dstMap).lg(ti).st16(0);
+        f.lg(dstP).lg(id).st16(0);
+        f.lg(uCntA).lg(cntV).i32c(65536).sub().i32c(65534).ltU().add().ls(uCntA);
+        f.lg(uPtr).lg(uCntA).st16(0);
         f.lg(nap).i32c(1).add().ls(nap);
-        set16(bUPrefA, () => f.lg(nap), () => f.lg(uCntA));
+        f.lg(dstP).i32c(2).add().ls(dstP);
+        f.lg(dstMap).i32c(2).add().ls(dstMap);
+        f.lg(uPtr).i32c(2).add().ls(uPtr);
       f.end();
+      f.lg(recPtrA).i32c(8).add().ls(recPtrA);
       f.lg(ti).i32c(1).add().ls(ti);
       f.br('strAL');
     f.end().end();
 
-    f.i32c(0).lt(nbp).ls(uCntB);
-    set16(bUPrefB, () => f.i32c(0), () => f.i32c(0));
-    f.i32c(0).ls(ti);
+    f.i32c(0).lt(nbp).lt(uCntB).ls(ti);
+    f.lg(bUPrefB).i32c(0).st16(0);
+    f.lg(bBp).ls(dstP);
+    f.lg(bMapB).ls(dstMap);
+    f.lg(bUPrefB).i32c(2).add().ls(uPtr);
+    f.lg(bBRec).lg(pre).i32c(3).shl().add().ls(recPtrB);
     f.loop('strBL').block('strBD');
       f.lg(ti).lg(nb).geS().brIf('strBD');
-      get16(bBId, () => f.lg(pre).lg(ti).add()); f.ls(id);
-      get16(bCntA, () => f.lg(id)).i32c(0).gtS().if_();
-        set16(bMapB, () => f.lg(nbp), () => f.lg(ti));
-        set16(bBp, () => f.lg(nbp), () => f.lg(id));
-        get16(bCntA, () => f.lg(id)).i32c(1).eq();
-        get16(bCntB, () => f.lg(id)).i32c(1).eq().and().if_();
-          f.lg(uCntB).i32c(1).add().ls(uCntB);
-        f.end();
+      f.lg(recPtrB).ld16u(6).ls(id);
+      f.gg(G_ID_META).lg(id).i32c(3).shl().add().ld32(4).ls(cntV);
+      f.lg(cntV).i32c(65535).and().i32c(65534).ne().if_();
+        f.lg(dstMap).lg(ti).st16(0);
+        f.lg(dstP).lg(id).st16(0);
+        f.lg(uCntB).lg(cntV).i32c(65536).sub().i32c(65534).ltU().add().ls(uCntB);
+        f.lg(uPtr).lg(uCntB).st16(0);
         f.lg(nbp).i32c(1).add().ls(nbp);
-        set16(bUPrefB, () => f.lg(nbp), () => f.lg(uCntB));
+        f.lg(dstP).i32c(2).add().ls(dstP);
+        f.lg(dstMap).i32c(2).add().ls(dstMap);
+        f.lg(uPtr).i32c(2).add().ls(uPtr);
       f.end();
+      f.lg(recPtrB).i32c(8).add().ls(recPtrB);
       f.lg(ti).i32c(1).add().ls(ti);
       f.br('strBL');
     f.end().end();
@@ -1208,17 +1236,26 @@ export function buildWasmBinary() {
       f.br('afterChanges');
     f.end();
 
-    set16(bAp, () => f.lg(nap), () => f.i32c(65534));
-    set16(bBp, () => f.lg(nbp), () => f.i32c(65535));
+    // Write 8 u16 sentinels (16 bytes) past Ap[nap] and Bp[nbp]
+    f.lg(bAp).lg(nap).i32c(1).shl().add().ls(dstP);
+    f.lg(dstP).i64c(0xfffefffefffefffen).st64u(0);
+    f.lg(dstP).i64c(0xfffefffefffefffen).st64u(8);
+    f.lg(bBp).lg(nbp).i32c(1).shl().add().ls(dstP);
+    f.lg(dstP).i64c(-1n).st64u(0);
+    f.lg(dstP).i64c(-1n).st64u(8);
 
-    // 6. Exact Snake-Dominance-Pruned Forward Myers
+    // 6. Exact Snake-Dominance-Pruned Forward Myers with 8x v128 SIMD snakes
+    // (idMeta is done; Phase C reuses O_ID_META_OR_MYERS!)
     f.lg(nap).lg(nbp).sub().ls(delta);
     f.i32c(0).ls(nx);
     f.loop('d0Sn').block('d0SnD');
-      get16(bAp, () => f.lg(nx));
-      get16(bBp, () => f.lg(nx));
-      f.ne().brIf('d0SnD');
-      f.lg(nx).i32c(1).add().ls(nx);
+      f.lg(bAp).lg(nx).i32c(1).shl().add().vld(0)
+        .lg(bBp).lg(nx).i32c(1).shl().add().vld(0)
+        .i8eq().i8bitmask().i32c(65535).xor().lt(mMask).if_();
+        f.lg(nx).lg(mMask).ctz().i32c(1).shrU().add().ls(nx);
+        f.br('d0SnD');
+      f.end();
+      f.lg(nx).i32c(8).add().ls(nx);
       f.br('d0Sn');
     f.end().end();
 
@@ -1262,14 +1299,25 @@ export function buildWasmBinary() {
         f.else_();
           f.lg(nx).ls(sx);
           f.lg(nx).lg(k).sub().ls(ny);
-          f.loop('snL').block('snD');
-            get16(bAp, () => f.lg(nx));
-            get16(bBp, () => f.lg(ny));
-            f.ne().brIf('snD');
+          get16(bAp, () => f.lg(nx));
+          get16(bBp, () => f.lg(ny));
+          f.eq().if_();
             f.lg(nx).i32c(1).add().ls(nx);
             f.lg(ny).i32c(1).add().ls(ny);
-            f.br('snL');
-          f.end().end();
+            f.loop('snL').block('snD');
+              f.lg(bAp).lg(nx).i32c(1).shl().add().vld(0)
+                .lg(bBp).lg(ny).i32c(1).shl().add().vld(0)
+                .i8eq().i8bitmask().i32c(65535).xor().lt(mMask).if_();
+                f.lg(mMask).ctz().i32c(1).shrU().ls(ti);
+                f.lg(nx).lg(ti).add().ls(nx);
+                f.lg(ny).lg(ti).add().ls(ny);
+                f.br('snD');
+              f.end();
+              f.lg(nx).i32c(8).add().ls(nx);
+              f.lg(ny).i32c(8).add().ls(ny);
+              f.br('snL');
+            f.end().end();
+          f.end();
           set32(vOffPtr, () => f.lg(k), () => f.lg(nx));
           f.lg(k).lg(newLo).ltS().if_().lg(k).ls(newLo).end();
           f.lg(k).ls(newHi);
@@ -1428,7 +1476,7 @@ export function buildWasmBinary() {
       f.lg(sPtr).i32c(3).add().ls(sPtr);
     f.end();
 
-    // Expand snakes -> ch (u16)
+    // Expand snakes -> ch (u16) with O(1) contiguous-snake fast-skip
     f.i32c(0).lt(curO).ls(curP);
     f.lg(sPtr).i32c(3).sub().ls(si);
     f.loop('expL').block('expD');
@@ -1436,28 +1484,66 @@ export function buildWasmBinary() {
       get16(bSnakes, () => f.lg(si)); f.ls(sx);
       get16(bSnakes, () => f.lg(si).i32c(1).add()); f.ls(y0);
       get16(bSnakes, () => f.lg(si).i32c(2).add()); f.ls(sl);
-      f.i32c(0).ls(ti);
-      f.loop('expInL').block('expInD');
-        f.lg(ti).lg(sl).geS().brIf('expInD');
-        get16(bMapA, () => f.lg(sx).lg(ti).add()); f.ls(ox);
-        get16(bMapB, () => f.lg(y0).lg(ti).add()); f.ls(oy);
-        f.lg(ox).lg(curO).gtS().lg(oy).lg(curP).gtS().or().if_();
-          f.lg(nCh).i32c(MAX_CH - 2).geS().if_().i32c(-1).ret().end();
-          f.lg(ox).lg(curO).sub().ls(dels);
-          f.lg(oy).lg(curP).sub().ls(ins);
-          set16(bChO, () => f.lg(nCh), () => f.lg(pre).lg(curO).add());
-          set16(bChP, () => f.lg(nCh), () => f.lg(pre).lg(curP).add());
-          set16(bChDels, () => f.lg(nCh), () => f.lg(dels));
-          set16(bChIns, () => f.lg(nCh), () => f.lg(ins));
-          f.lg(nCh).i32c(1).add().ls(nCh);
-          f.lg(deleted).lg(dels).add().ls(deleted);
-          f.lg(inserted).lg(ins).add().ls(inserted);
+
+      get16(bMapA, () => f.lg(sx)); f.ls(ox);
+      get16(bMapB, () => f.lg(y0)); f.ls(oy);
+      f.lg(ox).lg(curO).gtS().lg(oy).lg(curP).gtS().or().if_();
+        f.lg(nCh).i32c(MAX_CH - 2).geS().if_().i32c(-1).ret().end();
+        f.lg(ox).lg(curO).sub().ls(dels);
+        f.lg(oy).lg(curP).sub().ls(ins);
+        set16(bChO, () => f.lg(nCh), () => f.lg(pre).lg(curO).add());
+        set16(bChP, () => f.lg(nCh), () => f.lg(pre).lg(curP).add());
+        set16(bChDels, () => f.lg(nCh), () => f.lg(dels));
+        set16(bChIns, () => f.lg(nCh), () => f.lg(ins));
+        f.lg(nCh).i32c(1).add().ls(nCh);
+        f.lg(deleted).lg(dels).add().ls(deleted);
+        f.lg(inserted).lg(ins).add().ls(inserted);
+      f.end();
+      f.lg(ox).i32c(1).add().ls(curO);
+      f.lg(oy).i32c(1).add().ls(curP);
+
+      f.lg(sl).i32c(1).gtS().if_();
+        get16(bMapA, () => f.lg(sx).lg(sl).i32c(1).sub().add()); f.lg(ox).sub().lg(sl).i32c(1).sub().eq();
+        get16(bMapB, () => f.lg(y0).lg(sl).i32c(1).sub().add()).lg(oy).sub().lg(sl).i32c(1).sub().eq().and().if_();
+          f.lg(ox).lg(sl).add().ls(curO);
+          f.lg(oy).lg(sl).add().ls(curP);
+        f.else_();
+          f.i32c(1).ls(ti);
+          f.loop('expInL').block('expInD');
+            f.lg(ti).lg(sl).geS().brIf('expInD');
+            f.lg(ti).i32c(16).add().lg(sl).ltS().if_();
+              get16(bMapA, () => f.lg(sx).lg(ti).add()); f.lg(curO).eq();
+              get16(bMapB, () => f.lg(y0).lg(ti).add()); f.lg(curP).eq().and();
+              get16(bMapA, () => f.lg(sx).lg(ti).i32c(16).add().add()); f.lg(curO).i32c(16).add().eq().and();
+              get16(bMapB, () => f.lg(y0).lg(ti).i32c(16).add().add()); f.lg(curP).i32c(16).add().eq().and().if_();
+                f.lg(curO).i32c(16).add().ls(curO);
+                f.lg(curP).i32c(16).add().ls(curP);
+                f.lg(ti).i32c(16).add().ls(ti);
+                f.br('expInL');
+              f.end();
+            f.end();
+            get16(bMapA, () => f.lg(sx).lg(ti).add()); f.ls(ox);
+            get16(bMapB, () => f.lg(y0).lg(ti).add()); f.ls(oy);
+            f.lg(ox).lg(curO).gtS().lg(oy).lg(curP).gtS().or().if_();
+              f.lg(nCh).i32c(MAX_CH - 2).geS().if_().i32c(-1).ret().end();
+              f.lg(ox).lg(curO).sub().ls(dels);
+              f.lg(oy).lg(curP).sub().ls(ins);
+              set16(bChO, () => f.lg(nCh), () => f.lg(pre).lg(curO).add());
+              set16(bChP, () => f.lg(nCh), () => f.lg(pre).lg(curP).add());
+              set16(bChDels, () => f.lg(nCh), () => f.lg(dels));
+              set16(bChIns, () => f.lg(nCh), () => f.lg(ins));
+              f.lg(nCh).i32c(1).add().ls(nCh);
+              f.lg(deleted).lg(dels).add().ls(deleted);
+              f.lg(inserted).lg(ins).add().ls(inserted);
+            f.end();
+            f.lg(ox).i32c(1).add().ls(curO);
+            f.lg(oy).i32c(1).add().ls(curP);
+            f.lg(ti).i32c(1).add().ls(ti);
+            f.br('expInL');
+          f.end().end();
         f.end();
-        f.lg(ox).i32c(1).add().ls(curO);
-        f.lg(oy).i32c(1).add().ls(curP);
-        f.lg(ti).i32c(1).add().ls(ti);
-        f.br('expInL');
-      f.end().end();
+      f.end();
+
       f.lg(si).i32c(3).sub().ls(si);
       f.br('expL');
     f.end().end();
@@ -1477,7 +1563,7 @@ export function buildWasmBinary() {
 
     f.end(); // $afterChanges
 
-    // 7. Count hunks and emit
+    // 7. Count hunks and emit via batched wild-copy F_EMIT_RUN (skipping empty calls)
     f.i32c(0).lt(nHunks).ls(ti);
     f.loop('hCntL').block('hCntD');
       f.lg(ti).lg(nCh).geS().brIf('hCntD');
@@ -1495,7 +1581,7 @@ export function buildWasmBinary() {
       f.br('hCntL');
     f.end().end();
 
-    writeHeader(() => f.lg(n), () => f.lg(m), () => f.lg(nHunks), () => f.lg(deleted), () => f.lg(inserted));
+    writeHeaderOut(() => f.lg(n), () => f.lg(m), () => f.lg(nHunks), () => f.lg(deleted), () => f.lg(inserted));
 
     f.i32c(0).ls(hs);
     f.loop('hL').block('hD');
@@ -1530,16 +1616,16 @@ export function buildWasmBinary() {
       get16(bChIns, () => f.lg(he));
       f.add().lg(after).add().ls(oy);
 
-      ensureOut(() => f.i32c(64));
-      writeStr('@ ');
-      f.lg(oldStart).i32c(1).add().call(F_WRITE_UINT);
-      writeByte(32);
-      f.lg(oldEnd).lg(oldStart).sub().call(F_WRITE_UINT);
-      writeByte(32);
-      f.lg(newStart).i32c(1).add().call(F_WRITE_UINT);
-      writeByte(32);
-      f.lg(oy).lg(newStart).sub().call(F_WRITE_UINT);
-      writeStr('\\n');
+      ensureOut(64);
+      writeStrOut('@ ');
+      writeUintOut(() => f.lg(oldStart).i32c(1).add());
+      writeByteOut(32);
+      writeUintOut(() => f.lg(oldEnd).lg(oldStart).sub());
+      writeByteOut(32);
+      writeUintOut(() => f.lg(newStart).i32c(1).add());
+      writeByteOut(32);
+      writeUintOut(() => f.lg(oy).lg(newStart).sub());
+      writeStrOut('\\n');
 
       f.lg(oldStart).ls(at);
       f.lg(hs).ls(ti);
@@ -1550,73 +1636,35 @@ export function buildWasmBinary() {
         get16(bChDels, () => f.lg(ti)); f.ls(dels);
         get16(bChIns, () => f.lg(ti)); f.ls(ins);
 
-        f.loop('eq1L').block('eq1D');
-          f.lg(at).lg(co).geS().brIf('eq1D');
-          emitLineCall(
-            61,
-            () => get32(bAOff, () => f.lg(at)),
-            () => get16(bALen, () => f.lg(at)),
-            () => f.lg(at).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and()
-          );
-          f.lg(at).i32c(1).add().ls(at);
-          f.br('eq1L');
-        f.end().end();
-
-        f.i32c(0).ls(ox);
-        f.loop('delL').block('delD');
-          f.lg(ox).lg(dels).geS().brIf('delD');
-          f.lg(co).lg(ox).add().ls(kIdx);
-          emitLineCall(
-            45,
-            () => get32(bAOff, () => f.lg(kIdx)),
-            () => get16(bALen, () => f.lg(kIdx)),
-            () => f.lg(kIdx).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and()
-          );
-          f.lg(ox).i32c(1).add().ls(ox);
-          f.br('delL');
-        f.end().end();
-
-        f.i32c(0).ls(ox);
-        f.loop('insL').block('insD');
-          f.lg(ox).lg(ins).geS().brIf('insD');
-          f.lg(cp).lg(ox).add().ls(kIdx);
-          emitLineCall(
-            43,
-            () => get32(bBOff, () => f.lg(kIdx)),
-            () => get16(bBLen, () => f.lg(kIdx)),
-            () => f.lg(kIdx).lg(m).i32c(1).sub().eq().lg(newEndedNL).eqz().and()
-          );
-          f.lg(ox).i32c(1).add().ls(ox);
-          f.br('insL');
-        f.end().end();
+        f.lg(at).lg(co).ltS().if_();
+          emitRunCall(61, bARec, () => f.lg(at), () => f.lg(co), bareOld);
+        f.end();
+        f.lg(dels).i32c(0).gtS().if_();
+          emitRunCall(45, bARec, () => f.lg(co), () => f.lg(co).lg(dels).add(), bareOld);
+        f.end();
+        f.lg(ins).i32c(0).gtS().if_();
+          emitRunCall(43, bBRec, () => f.lg(cp), () => f.lg(cp).lg(ins).add(), bareNew);
+        f.end();
 
         f.lg(co).lg(dels).add().ls(at);
         f.lg(ti).i32c(1).add().ls(ti);
         f.br('ciL');
       f.end().end();
 
-      f.loop('eq2L').block('eq2D');
-        f.lg(at).lg(oldEnd).geS().brIf('eq2D');
-        emitLineCall(
-          61,
-          () => get32(bAOff, () => f.lg(at)),
-          () => get16(bALen, () => f.lg(at)),
-          () => f.lg(at).lg(n).i32c(1).sub().eq().lg(oldEndedNL).eqz().and()
-        );
-        f.lg(at).i32c(1).add().ls(at);
-        f.br('eq2L');
-      f.end().end();
+      f.lg(at).lg(oldEnd).ltS().if_();
+        emitRunCall(61, bARec, () => f.lg(at), () => f.lg(oldEnd), bareOld);
+      f.end();
 
       f.lg(he).i32c(1).add().ls(hs);
       f.br('hL');
     f.end().end();
 
-    ensureOut(() => f.i32c(2));
-    writeByte(34);
+    ensureOut(2);
+    writeByteOut(34);
 
     f.end(); // $emitDone
     f.end(); // $caseDone
-    f.gg(G_OUT_POS).lg(outBase).sub();
+    f.lg(outP).lg(outBase).sub();
     funcs.push(f);
   }
 
