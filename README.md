@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/Regian1117/diff-speed-01-20261126/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/Regian1117/diff-speed-01-20261126/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126?utm_source=github&utm_medium=readme&utm_campaign=diff-speed-01-run-20261126)
 
-Exact drop-in replacement for `makefun-diff 1.0.0` using a pure-JS-emitted WebAssembly SIMD pipeline (`v128` JSON/newline scanning, synced prefix matching, unmatchable-line strip reduction, and Exact Snake-Dominance-Pruned Forward Myers) with zero-copy file I/O and exact JS fallback.
+Exact drop-in replacement for `makefun-diff 1.0.0` using a Pure-CJS 21-byte entrypoint (`main.ts` -> `r.cjs`) driving a pre-slid streaming 8.06 MiB WebAssembly SIMD128 (`v128`) engine with interleaved line metadata, mask-drain scanning, 64-byte SIMD block-sync, `v128` output emission, Exact Snake-Dominance-Pruned Forward Myers, and exact pure-JS fallback (`solve.js`).
 
 ## Run it
 

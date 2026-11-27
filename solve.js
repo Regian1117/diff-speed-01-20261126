@@ -1,5 +1,7 @@
-import fs from 'node:fs';
-import { getWasmEngine, solveInMemory, SCRATCH_BYTES } from './wasm-core.js';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const rCore = require('./r.cjs');
 
 const NEG = -1073741824;
 const CONTEXT = 3;
@@ -24,10 +26,7 @@ function countLines(text) {
   return count;
 }
 
-/**
- * Exact Snake-Dominance-Pruned Forward Myers on stripped sequences Ap[0..nap-1], Bp[0..nbp-1].
- * Preserves makefun-diff's deletion-over-insertion tie-break.
- */
+/** Exact Snake-Dominance-Pruned Forward Myers on stripped sequences. */
 function snakeDomMyers(Ap, nap, Bp, nbp, cntA, cntB) {
   Ap[nap] = -1;
   Bp[nbp] = -2;
@@ -321,51 +320,12 @@ export function run(input) {
   return out.join('');
 }
 
-function layoutForInput(inLen) {
-  const scratchBase = (inLen + 64) & ~63;
-  const outBase = (scratchBase + SCRATCH_BYTES + 64) & ~63;
-  const outCap = Math.max(4 * 1024 * 1024, inLen * 2 + 1024 * 1024);
-  return { scratchBase, outBase, outEnd: outBase + outCap, totalBytes: outBase + outCap };
-}
-
-function solveFallbackJson(buf) {
+/** Fast batch solver over raw /input/cases.json Buffer; falls back cleanly to pure JS on edge shapes. */
+export function solveCasesBuffer(buf) {
+  const fast = rCore.solveCasesBuffer(buf);
+  if (fast !== null) return fast;
   const cases = JSON.parse(buf.toString('utf8'));
   const answers = new Array(cases.length);
   for (let i = 0; i < cases.length; i++) answers[i] = run(cases[i].input);
-  return JSON.stringify(answers);
-}
-
-/** Fast batch solver over raw /input/cases.json Buffer; falls back cleanly to pure JS on edge shapes. */
-export function solveCasesBuffer(buf) {
-  const inLen = buf.length;
-  const { scratchBase, outBase, outEnd, totalBytes } = layoutForInput(inLen);
-  const eng = getWasmEngine(totalBytes);
-  eng.u8.set(buf, 0);
-  const res = solveInMemory(eng, inLen, scratchBase, outBase, outEnd);
-  if (res === null) return Buffer.from(solveFallbackJson(buf), 'utf8');
-  return Buffer.from(eng.u8.subarray(res.outOff, res.outOff + res.outLen));
-}
-
-/** Zero-copy file-to-file batch solver reading /input/cases.json directly into WASM memory. */
-export function solveCasesFile(inPath, outPath) {
-  const fd = fs.openSync(inPath, 'r');
-  const inLen = fs.fstatSync(fd).size;
-  const { scratchBase, outBase, outEnd, totalBytes } = layoutForInput(inLen);
-  const eng = getWasmEngine(totalBytes);
-  let off = 0;
-  while (off < inLen) {
-    const nRead = fs.readSync(fd, eng.u8, off, inLen - off, off);
-    if (nRead === 0) break;
-    off += nRead;
-  }
-  fs.closeSync(fd);
-
-  const res = solveInMemory(eng, inLen, scratchBase, outBase, outEnd);
-  if (res !== null) {
-    fs.writeFileSync(outPath, eng.u8.subarray(res.outOff, res.outOff + res.outLen));
-    return true;
-  }
-  const buf = Buffer.from(eng.u8.subarray(0, inLen));
-  fs.writeFileSync(outPath, solveFallbackJson(buf));
-  return false;
+  return Buffer.from(JSON.stringify(answers), 'utf8');
 }
